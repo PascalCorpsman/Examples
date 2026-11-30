@@ -45,6 +45,7 @@ Collection of classes and examples that are mainly related to Serial and Network
 
 | Example | Description |
 | --- | --- |
+| [MCP](TCP_IP/MCP) | Smart home demo that exposes devices to LLM clients via the Model Context Protocol (MCP) |
 | [MQTT_Broker](TCP_IP/MQTT_Broker) | Shows a implementation of uMQTTbroker.pas (only publish / subscibe no evaluations) |
 | [MQTT_Publisher](TCP_IP/MQTT_Publisher) | Demo that can send MQTT Publish messages to a given IP-Address (no security login) |
 | [Rest](TCP_IP/Rest) | Demo to show capabilities of urest.pas |
@@ -56,6 +57,7 @@ Collection of classes and examples that are mainly related to Serial and Network
 | uchunkmanager.pas | Server / Client component to send packages of data through a TCP-IP connection (need L-Net) |
 | uhtml.pas | HTML-DOM parser |
 | uip.pas | Some helper routines to work and get IP's |
+| [umcp.pas](TCP_IP/umcp.pas) | MCP server that provides tools to LLM clients via JSON-RPC over HTTP (needs Lnet) |
 | umultipartformdatastream.pas | Class to create HTML Multipartforms as a stream |
 | urest.pas | implementation of a rest server / client |
 | usynapsecomponents.pas | Class that tries to mimik lNet interface but uses Synapse |

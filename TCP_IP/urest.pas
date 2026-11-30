@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uRest.pas                                                       11.08.2025 *)
 (*                                                                            *)
-(* Version     : 0.06                                                         *)
+(* Version     : 0.07                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -28,6 +28,7 @@
 (*               0.04 - support more detailed post results                    *)
 (*               0.05 - support post with no params                           *)
 (*               0.06 - connected property for TRestClient                    *)
+(*               0.07 - Cleanup and add 202                                   *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -40,11 +41,28 @@ Interface
 Uses
   Classes, SysUtils, lnet, uJSON;
 
+Const
+  // All codes supported by "CodetoHTTPString", new codes must be added there too.
+  HTTP_OK = 200;
+  HTTP_Created = 201;
+  HTTP_Accepted = 202;
+  HTTP_No_Content = 204;
+  HTTP_Not_Modified = 304;
+  HTTP_Bad_Request = 400;
+  HTTP_Unauthorized = 401;
+  HTTP_Forbidden = 403;
+  HTTP_Not_Found = 404;
+  HTTP_Method_Not_Allowed = 405;
+  HTTP_Conflict = 409;
+  HTTP_Unprocessable_Entity = 422;
+  HTTP_Internal_Server_Error = 500;
+  HTTP_Not_Implemented = 501;
+
 Type
 
   TPostResult = Record
     HTTPCode: Integer; // Supported are all in "CodetoHTTPString", if you need more you need to adjust that function !
-    Content: TJSONObj; // If Nil HTTP-Code needs to be 204 or 304 !
+    Content: TJSONObj; // If Nil HTTP-Code needs to be 202, 204 or 304 !
   End;
 
   TOnReceiveHTTPDocument = Procedure(Sender: TObject; Const Header: TStrings; Body: TStrings) Of Object;
@@ -295,22 +313,23 @@ Function CodetoHTTPString(code: Integer): String;
 Begin
   result := '';
   Case code Of
-    200: result := '200 OK';
-    201: result := '201 Created';
-    204: result := '204 No Content';
+    HTTP_OK: result := '200 OK';
+    HTTP_Created: result := '201 Created';
+    HTTP_Accepted: result := '202 Accepted';
+    HTTP_No_Content: result := '204 No Content';
 
-    304: result := '304 Not Modified';
+    HTTP_Not_Modified: result := '304 Not Modified';
 
-    400: result := '400 Bad Request';
-    401: result := '401 Unauthorized';
-    403: result := '403 Forbidden';
-    404: result := '404 Not Found';
-    405: result := '405 Method Not Allowed';
-    409: result := '409 Conflict';
-    422: result := '422 Unprocessable Entity';
+    HTTP_Bad_Request: result := '400 Bad Request';
+    HTTP_Unauthorized: result := '401 Unauthorized';
+    HTTP_Forbidden: result := '403 Forbidden';
+    HTTP_Not_Found: result := '404 Not Found';
+    HTTP_Method_Not_Allowed: result := '405 Method Not Allowed';
+    HTTP_Conflict: result := '409 Conflict';
+    HTTP_Unprocessable_Entity: result := '422 Unprocessable Entity';
 
-    500: result := '500 Internal Server Error';
-    501: result := '501 Not Implemented';
+    HTTP_Internal_Server_Error: result := '500 Internal Server Error';
+    HTTP_Not_Implemented: result := '501 Not Implemented';
   Else Begin
       Raise exception.create('CodetoHTTP: Error, unknown code: ' + inttostr(code));
     End;
@@ -328,8 +347,9 @@ Begin
    * Liste aller HTTP-Codes die keinen Content haben dürfen!
    *)
   If (
-    (HTTPCode = 204)
-    Or (HTTPCode = 304)
+    (HTTPCode = HTTP_Accepted)
+    Or (HTTPCode = HTTP_No_Content)
+    Or (HTTPCode = HTTP_Not_Modified)
     ) And (Content) Then Begin
     result := false;
   End;
@@ -341,12 +361,12 @@ Begin
    * folgenden einen Body "verlangt".
    *)
   If (
-    (HTTPCode = 200)
-    Or (HTTPCode = 400)
-    Or (HTTPCode = 404)
-    Or (HTTPCode = 405)
-    Or (HTTPCode = 422)
-    Or (HTTPCode = 501)
+    (HTTPCode = HTTP_OK)
+    Or (HTTPCode = HTTP_Bad_Request)
+    Or (HTTPCode = HTTP_Not_Found)
+    Or (HTTPCode = HTTP_Method_Not_Allowed)
+    Or (HTTPCode = HTTP_Unprocessable_Entity)
+    Or (HTTPCode = HTTP_Not_Implemented)
     ) And (Not Content) Then Begin
     result := false;
   End;
@@ -553,7 +573,7 @@ Begin
       // Error, unknown CMD
       // TODO: der Allow Tag ist nun verloren gegangen :/
       SendResponce(
-        405,
+        HTTP_Method_Not_Allowed,
         '{"error": ' + StringToJsonString('Method ' + cmd + ' is not supported for this resource') + '}',
         pu^.Socket
         );
@@ -619,14 +639,14 @@ Begin
   For i := 0 To high(fGetPaths) Do Begin
     If fGetPaths[i].path = Path Then Begin
       j := fGetPaths[i].Handler(self, Path, Header);
-      SendResponce(200, j.ToString(), aSocket);
+      SendResponce(HTTP_OK, j.ToString(), aSocket);
       j.free;
       exit;
     End;
   End;
   // Fehler code unknown Path ..
   SendResponce(
-    404,
+    HTTP_Not_Found,
     '{"error":' + StringToJsonString('Path ' + Path + ' not found') + '}',
     aSocket
     );
@@ -681,7 +701,7 @@ Begin
     Except
       // Fehler Anfrage nicht Parsbar
       SendResponce(
-        400, '{"error":' + StringToJsonString('Post ' + Path + ' without valid data') + '}',
+        HTTP_Bad_Request, '{"error":' + StringToJsonString('Post ' + Path + ' without valid data') + '}',
         aSocket
         );
       exit;
@@ -706,7 +726,7 @@ Begin
   If assigned(j) Then j.free;
   // Fehler kein Handler definiert
   SendResponce(
-    501,
+    HTTP_Not_Implemented,
     '{"error":' + StringToJsonString('No handler for path ' + Path) + '}',
     aSocket
     );
@@ -733,6 +753,14 @@ Begin
   End
   Else Begin
     // Bodyless responce
+    (*
+     * The connection stays open, so without Content-Length a client would
+     * read the body until the connection closes (RFC 9112, section 6.3).
+     * 204 and 304 never have a body and must not send Content-Length: 0.
+     *)
+    If (HTTPCode <> HTTP_No_Content) And (HTTPCode <> HTTP_Not_Modified) Then Begin
+      Header := Header + 'Content-Length: 0' + CRT;
+    End;
     res :=
       Header + CRT
       ;
@@ -920,28 +948,28 @@ Var
   j: TJSONObj;
   jp: TJSONParser;
   sa: TStringArray;
+  HTTPCode: Integer;
 Begin
-  // Read HTTP Status , wenn <> 204 -> Body lesen
   sa := Header[0].Split(' ');
-  If (sa[1] = '204') Then Begin
+  HTTPCode := 0;
+  If length(sa) > 1 Then HTTPCode := StrToIntDef(sa[1], 0);
+  If HTTPCode = HTTP_Not_Modified Then Begin
+    HandleMessage('Not Modified');
+    exit;
+  End;
+  // Successful responses without body (e.g. 202 Accepted) have nothing to parse
+  If (HTTPCode = HTTP_No_Content) Or
+    ((HTTPCode >= 200) And (HTTPCode <= 299) And (trim(Body.Text) = '')) Then Begin
     HandleMessage('OK');
     exit;
-  End
-  Else Begin
-    If (sa[1] = '304') Then Begin
-      HandleMessage('Not Modified');
-      exit;
-    End
-    Else Begin
-      jp := TJSONParser.Create;
-      Try
-        j := jp.Parse(Body.Text);
-      Except
-        j := Nil;
-      End;
-      jp.free;
-    End;
   End;
+  jp := TJSONParser.Create;
+  Try
+    j := jp.Parse(Body.Text);
+  Except
+    j := Nil;
+  End;
+  jp.free;
   If Not assigned(j) Then Begin
     HandleMessage('Error, got invalid data.');
     exit;
