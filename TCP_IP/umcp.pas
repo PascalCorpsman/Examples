@@ -454,7 +454,7 @@ Begin
    * Prüft fCapabilities auf gültigkeit und wirft ggf eine exception.
    *)
   If length(fTools) = 0 Then Begin
-    Raise exception.create('Error, nothing registered.');
+    Raise exception.create('TMCPServer: Error, no Register* functions called, server will not work.');
   End;
 End;
 
