@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* TMCPServer                                                      26.11.2026 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -25,10 +25,17 @@
 (*               are not implemented yet.                                     *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: JSON-RPC error member was named "Error"          *)
+(*                      Use local format settings instead of global ones      *)
+(*                      Report protocol version 2025-11-25 on initialize      *)
+(*                      Optional interface parameter for Listen               *)
 (*                                                                            *)
 (******************************************************************************)
 (*
- * Online Spec: https://modelcontextprotocol.io/specification/2026-07-28
+ * Online Spec: https://modelcontextprotocol.io/specification/2025-11-25
+ *
+ * Implemented is the lifecycle with the initialize handshake, see
+ * MCP_PROTOCOL_VERSION for the reported protocol revision.
  *)
 Unit umcp;
 
@@ -46,6 +53,22 @@ Uses
   Classes, SysUtils, lNet, urest, uJSON;
 
 Const
+  (*
+   * Protocol revision reported as answer to "initialize".
+   *
+   * This server implements the lifecycle with the initialize handshake:
+   *   initialize -> notifications/initialized -> tools/list, tools/call
+   * 2025-11-25 is the latest revision that uses this handshake.
+   *
+   * Revision 2026-07-28 is stateless: it has no initialize, uses
+   * server/discover and sends the version as _meta with every request.
+   * That is not implemented, so 2026-07-28 must not be reported here.
+   *
+   * The version requested by the client is not evaluated, a client that
+   * does not support 2025-11-25 will disconnect.
+   *)
+  MCP_PROTOCOL_VERSION = '2025-11-25';
+
   JSONRPC_PARSE_ERROR = -32700;
   JSONRPC_INVALID_REQUEST = -32600;
   JSONRPC_METHOD_NOT_FOUND = -32601;
@@ -121,8 +144,8 @@ Type
   End;
 
   TServerInfo = Record
-    Name: String;
-    Title: String;
+    Name: String; // Eindeutige, maschinenlesbare Identifikation
+    Title: String; // Menschenfreundliche Bezeichnung [Optional]
     Version: String;
   End;
 
@@ -156,9 +179,16 @@ Type
 
     Procedure CallAction; // Ruft die Callaction der TCP-Komponente auf (nur notwendig, wenn keine LCL variante verwendet wird.)
 
+    (*
+     * TODO: die anderen Fehlen noch
+     *)
     Function RegisterTool(aName, aDescription: String; aShema: TJSONObj; aCallback: TToolCallback): Boolean;
 
-    Function Listen(aPort: Word; aServerInfo: TServerInfo): Boolean;
+    (*
+     * aInterface is the local address to listen on, use '127.0.0.1' to
+     * accept only connections from the own computer.
+     *)
+    Function Listen(aPort: Word; aServerInfo: TServerInfo; Const aInterface: String = LADDR_ANY): Boolean;
   End;
 
 Implementation
@@ -170,6 +200,7 @@ Function TMCPServer.OnMCPRequest(Sender: TObject; Const aPath: String;
 Var
   jo: TJSONObj;
   value: String;
+  fs: TFormatSettings;
 Begin
   // Default
   Result.HTTPCode := HTTP_Bad_Request;
@@ -181,8 +212,9 @@ Begin
     exit;
   End;
   value := TJSONValue(jo).Value;
-  FormatSettings.DecimalSeparator := '.';
-  If StrToFloat(value) < 2.0 Then Begin
+  fs := DefaultFormatSettings; // Local copy, the settings of the application stay untouched
+  fs.DecimalSeparator := '.';
+  If StrToFloat(value, fs) < 2.0 Then Begin
     Result.Content := StrToJSON('{}');
     exit;
   End;
@@ -228,13 +260,15 @@ Begin
   s := '{' +
     '"jsonrpc": "2.0",' +
     '"result": {' +
-    '  "protocolVersion": "2026-07-28",' +
+    '  "protocolVersion": "' + MCP_PROTOCOL_VERSION + '",' +
     '  "capabilities": {' +
     '  },' +
     '  "serverInfo": {' +
-    '    "name": "' + fServerInfo.Name + '",' +
-    '    "title":"' + fServerInfo.Title + '",' +
-    '    "version": "' + fServerInfo.Version + '"' +
+    '    "name": "' + fServerInfo.Name + '",';
+  If fServerInfo.Title <> '' Then Begin
+    s := s + '    "title":"' + fServerInfo.Title + '",';
+  End;
+  s := s + '    "version": "' + fServerInfo.Version + '"' +
     '  }' +
     '}' +
     '}';
@@ -516,7 +550,7 @@ Begin
   If assigned(aID) Then
     TJSONNode(result).AddObj(aID);
   jn := TJSONNode.Create;
-  TJSONNode(result).AddObj(TJSONNodeObj.Create('Error', jn));
+  TJSONNode(result).AddObj(TJSONNodeObj.Create('error', jn));
   jn.AddObj(TJSONValue.Create('code', inttostr(aCode), false));
   jn.AddObj(TJSONValue.Create('message', aMessage, True));
 End;
@@ -569,11 +603,12 @@ Begin
   fTools[high(fTools)].Callback := aCallback;
 End;
 
-Function TMCPServer.Listen(aPort: Word; aServerInfo: TServerInfo): Boolean;
+Function TMCPServer.Listen(aPort: Word; aServerInfo: TServerInfo;
+  Const aInterface: String): Boolean;
 Begin
   CheckConfiguration;
   fServerInfo := aServerInfo;
-  result := fServer.Listen(aPort);
+  result := fServer.Listen(aPort, aInterface);
 End;
 
 End.

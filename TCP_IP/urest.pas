@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uRest.pas                                                       11.08.2025 *)
 (*                                                                            *)
-(* Version     : 0.07                                                         *)
+(* Version     : 0.08                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -29,6 +29,7 @@
 (*               0.05 - support post with no params                           *)
 (*               0.06 - connected property for TRestClient                    *)
 (*               0.07 - Cleanup and add 202                                   *)
+(*               0.08 - Optional interface parameter for TRestServer.Listen   *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -171,7 +172,8 @@ Type
     Procedure RegisterGetHandler(Const aGetPath: String; Const aHandler: TGetHandler);
     Procedure RegisterPostHandler(Const aPostPath: String; Const aHandler: TPostHandler);
 
-    Function Listen(aPort: integer): Boolean;
+    // aInterface is the local address to listen on, use '127.0.0.1' to accept only connections from the own computer.
+    Function Listen(aPort: integer; Const aInterface: String = LADDR_ANY): Boolean;
     Procedure DisConnect(Const Forced: Boolean);
   End;
 
@@ -795,13 +797,13 @@ Begin
   fPostPaths[high(fPostPaths)].Handler := aHandler;
 End;
 
-Function TRestServer.Listen(aPort: integer): Boolean;
+Function TRestServer.Listen(aPort: integer; Const aInterface: String): Boolean;
 Begin
   result := false;
   If (fPostPaths = Nil) And (fGetPaths = Nil) Then Begin
     Raise Exception.Create('Error, no path handler set.');
   End;
-  result := fTCPConnection.Listen(aPort);
+  result := fTCPConnection.Listen(aPort, aInterface);
 End;
 
 Procedure TRestServer.DisConnect(Const Forced: Boolean);
