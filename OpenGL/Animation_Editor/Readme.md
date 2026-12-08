@@ -2,6 +2,8 @@
 
 This application utilize uopengl_animation.pas to create .ani files which than can be loaded and used in OpenGL applications.
 
+The editor can also be controlled by MCP (Model Context Protocol) clients; see [MCP support](#mcp-support).
+
 ![](preview.png)
 
 ## What is a .ani file?
@@ -29,3 +31,32 @@ Animation Editor supports .bmp and .png files. If you use the "animation uses tr
 6. After setting up all needed parameters click the "Create OpenGL preview" button for each sprite (or save and reload the .ani file). In the preview area below you should now see your animation beeing rendered. By using the preview angle slider you should be able to see the "red" line rotating and the numbers beeing scrolled through.
 7. When comparing the red arrow which is shown on the right side of the preview area, you see that there is one last step that needs to be done. Adjust the "Angle Offset" value from 0 to 22.5 (= (360 / 8) / 2) to get a better visual experience (to see why this is needed set the preview angle to 337 degree with and without the correction value and look what happens if you increase preview angle up to 359).
 8. Store the .ani file and we are finished.
+
+# MCP support
+
+The standalone Animation Editor includes an optional MCP server using JSON-RPC over HTTP. Start the built application from its application directory and keep it running:
+
+* Linux: `./project1 -mcp`
+* Windows PowerShell: `.\project1.exe -mcp`
+
+MCP is disabled by default. With `-mcp`, the server listens only on `127.0.0.1`, at `http://127.0.0.1:8001/mcp`. To choose another free port, add `-port <port>` (1-65535), for example `./project1 -mcp -port 8002`, and change the client's URL to match.
+
+For VS Code Copilot, follow the [VS Code integration guide](VS_Code_Integration/README.md). The integration folder provides a ready-to-use MCP configuration and an `animation-editor` agent skill.
+
+## Available tools
+
+| Tool | Description |
+| --- | --- |
+| `get_animation` | Read editor readiness and the current animation settings. |
+| `new_animation` | Reset the current animation, with an explicit option to discard unsaved changes. |
+| `import_sprite_sheet` | Import a Base64-encoded PNG sprite sheet into a source range. |
+| `configure_range` | Set the frame offset/count and optionally the source range's frame grid. |
+| `append_derived_range` | Add a derived angle range sharing the preceding source texture. |
+| `build_preview` | Build the OpenGL preview for a range. |
+| `set_angle_offset` | Set the document's angle offset in degrees. |
+| `export_animation` | Create an `.ani` snapshot and return its export metadata. |
+| `read_animation_export` | Read the snapshot as Base64-encoded chunks. |
+
+Call `get_animation` first; if it reports `ready: false`, wait for initialization and retry. Range indices and frame offsets are zero-based. Importing an image does not build the OpenGL preview: call `build_preview` for the source range before its derived ranges.
+
+PNG import and `.ani` export require a client that transfers the encoded bytes directly. An MCP export does not save on the editor host or clear unsaved changes. Use the editor GUI to open existing `.ani` files, save locally or adjust the preview angle slider.

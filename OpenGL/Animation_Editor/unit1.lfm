@@ -10,9 +10,10 @@ object Form1: TForm1
   ClientWidth = 981
   Menu = MainMenu1
   Position = poScreenCenter
-  LCLVersion = '3.99.0.0'
+  LCLVersion = '5.99.0.0'
   OnCloseQuery = FormCloseQuery
   OnCreate = FormCreate
+  OnDestroy = FormDestroy
   OnDropFiles = FormDropFiles
   object OpenGLControl1: TOpenGLControl
     Left = 24
@@ -29,19 +30,19 @@ object Form1: TForm1
     Top = 8
     Width = 760
     Caption = ' Sprite settings '
-    ClientHeight = 319
+    ClientHeight = 318
     ClientWidth = 758
     TabOrder = 3
     object Label4: TLabel
       Left = 8
       Height = 16
       Top = 8
-      Width = 35
+      Width = 34
       Caption = 'Name'
     end
     object Edit1: TEdit
       Left = 48
-      Height = 26
+      Height = 30
       Top = 0
       Width = 80
       TabOrder = 0
@@ -52,21 +53,21 @@ object Form1: TForm1
       Left = 144
       Height = 16
       Top = 8
-      Width = 77
+      Width = 71
       Caption = 'Angle range:'
     end
     object Label6: TLabel
       Left = 232
       Height = 16
       Top = 8
-      Width = 41
+      Width = 39
       Caption = 'Label6'
     end
     object Label8: TLabel
       Left = 8
       Height = 16
       Top = 40
-      Width = 37
+      Width = 35
       Caption = 'Image'
     end
     object Button3: TButton
@@ -97,12 +98,12 @@ object Form1: TForm1
       Top = 34
       Width = 176
       Caption = ' Subimage rect '
-      ClientHeight = 96
+      ClientHeight = 95
       ClientWidth = 174
       TabOrder = 4
       object Edit3: TEdit
         Left = 40
-        Height = 26
+        Height = 30
         Hint = 'Top edge in pixel'
         Top = 2
         Width = 50
@@ -114,7 +115,7 @@ object Form1: TForm1
       end
       object Edit4: TEdit
         Left = 112
-        Height = 26
+        Height = 30
         Hint = 'Right edge in pixel'
         Top = 31
         Width = 50
@@ -126,9 +127,9 @@ object Form1: TForm1
       end
       object Edit5: TEdit
         Left = 88
-        Height = 26
+        Height = 30
         Hint = 'Bottom edge in pixel'
-        Top = 56
+        Top = 64
         Width = 50
         ParentShowHint = False
         ShowHint = True
@@ -138,7 +139,7 @@ object Form1: TForm1
       end
       object Edit6: TEdit
         Left = 8
-        Height = 26
+        Height = 30
         Hint = 'Left edge in pixel'
         Top = 31
         Width = 50
@@ -151,7 +152,7 @@ object Form1: TForm1
       object Button4: TButton
         Left = 64
         Height = 25
-        Top = 29
+        Top = 32
         Width = 40
         Caption = 'set'
         TabOrder = 2
@@ -160,9 +161,9 @@ object Form1: TForm1
     end
     object CheckBox1: TCheckBox
       Left = 64
-      Height = 22
+      Height = 20
       Top = 40
-      Width = 71
+      Width = 73
       Caption = 'Derived'
       TabOrder = 1
       OnClick = CheckBox1Click
@@ -178,9 +179,9 @@ object Form1: TForm1
     end
     object CheckBox2: TCheckBox
       Left = 8
-      Height = 22
+      Height = 20
       Top = 128
-      Width = 196
+      Width = 200
       Caption = 'animation uses transparency'
       TabOrder = 5
       OnClick = CheckBox2Click
@@ -189,19 +190,19 @@ object Form1: TForm1
       Left = 16
       Height = 16
       Top = 256
-      Width = 77
+      Width = 75
       Caption = 'Renderwidth'
     end
     object Label11: TLabel
       Left = 232
       Height = 16
       Top = 256
-      Width = 82
+      Width = 78
       Caption = 'Renderheight'
     end
     object Edit7: TEdit
       Left = 111
-      Height = 26
+      Height = 30
       Top = 248
       Width = 80
       TabOrder = 11
@@ -210,7 +211,7 @@ object Form1: TForm1
     end
     object Edit8: TEdit
       Left = 327
-      Height = 26
+      Height = 30
       Top = 248
       Width = 80
       TabOrder = 12
@@ -221,12 +222,12 @@ object Form1: TForm1
       Left = 232
       Height = 16
       Top = 192
-      Width = 72
+      Width = 70
       Caption = 'Framecount'
     end
     object Edit9: TEdit
       Left = 328
-      Height = 26
+      Height = 30
       Top = 184
       Width = 80
       TabOrder = 9
@@ -237,7 +238,7 @@ object Form1: TForm1
       Left = 231
       Height = 16
       Top = 160
-      Width = 87
+      Width = 86
       Caption = 'Frames per col'
     end
     object Label14: TLabel
@@ -249,7 +250,7 @@ object Form1: TForm1
     end
     object Edit10: TEdit
       Left = 327
-      Height = 26
+      Height = 30
       Top = 152
       Width = 80
       TabOrder = 7
@@ -258,7 +259,7 @@ object Form1: TForm1
     end
     object Edit11: TEdit
       Left = 112
-      Height = 26
+      Height = 30
       Top = 152
       Width = 80
       TabOrder = 6
@@ -269,12 +270,12 @@ object Form1: TForm1
       Left = 95
       Height = 16
       Top = 224
-      Width = 118
+      Width = 117
       Caption = 'Time per frame [ms]'
     end
     object Edit12: TEdit
       Left = 216
-      Height = 26
+      Height = 30
       Top = 216
       Width = 80
       TabOrder = 10
@@ -292,7 +293,7 @@ object Form1: TForm1
     end
     object Edit13: TEdit
       Left = 112
-      Height = 26
+      Height = 30
       Top = 184
       Width = 80
       TabOrder = 8
@@ -347,14 +348,14 @@ object Form1: TForm1
     Left = 352
     Height = 16
     Top = 473
-    Width = 84
+    Width = 80
     Caption = 'Preview angle'
   end
   object Label3: TLabel
     Left = 784
     Height = 16
     Top = 472
-    Width = 41
+    Width = 39
     Caption = 'Label3'
   end
   object Button1: TButton
@@ -379,12 +380,12 @@ object Form1: TForm1
     Left = 352
     Height = 16
     Top = 450
-    Width = 77
+    Width = 73
     Caption = 'Angle Offset'
   end
   object Edit2: TEdit
     Left = 448
-    Height = 26
+    Height = 30
     Top = 440
     Width = 80
     TabOrder = 5
@@ -413,7 +414,7 @@ object Form1: TForm1
     Left = 784
     Height = 16
     Top = 528
-    Width = 49
+    Width = 46
     Caption = 'Label16'
   end
   object Button6: TButton
@@ -429,7 +430,7 @@ object Form1: TForm1
     Left = 352
     Height = 32
     Top = 351
-    Width = 77
+    Width = 72
     Caption = 'Background '#10'color'
   end
   object Shape1: TShape
@@ -538,5 +539,12 @@ object Form1: TForm1
     Filter = 'Portable Network File|*.png|All Files|*.*'
     Left = 320
     Top = 96
+  end
+  object LTCPComponent1: TLTCPComponent
+    Port = 0
+    Timeout = 0
+    ReuseAddress = False
+    Left = 688
+    Top = 353
   end
 end

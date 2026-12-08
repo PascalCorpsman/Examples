@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* Animation Editor                                                ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.10                                                         *)
+(* Version     : 0.11                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -40,6 +40,7 @@
 (*               0.08 - ADD: drop .ani files on app                           *)
 (*               0.09 - FIX: Preview image was not correct                    *)
 (*               0.10 - ADD: swap to shader mode                              *)
+(*               0.11 - ADD: enable MCP support                               *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -52,13 +53,14 @@ Interface
 
 Uses
   Classes, SysUtils, FPImage, FileUtil, LResources, Forms, Controls, Graphics,
-  Dialogs, ExtCtrls, StdCtrls, Menus, ExtDlgs, OpenGlcontext,
+  Dialogs, ExtCtrls, StdCtrls, Menus, ExtDlgs, OpenGlcontext, lNetComponents,
   (*
    * Kommt ein Linkerfehler wegen OpenGL dann: sudo apt-get install freeglut3-dev
    *)
   dglOpenGL // see https://github.com/PascalCorpsman/Examples#dependencies
   , uopengl_graphikengine // see https://github.com/PascalCorpsman/Examples/tree/master/OpenGL
   , uopengl_animation // see https://github.com/PascalCorpsman/Examples/tree/master/OpenGL
+  , umcp_server
   ;
 
 Type
@@ -113,6 +115,7 @@ Type
     Label8: TLabel;
     Label9: TLabel;
     ListBox1: TListBox;
+    LTCPComponent1: TLTCPComponent;
     MainMenu1: TMainMenu;
     MenuItem1: TMenuItem;
     MenuItem2: TMenuItem;
@@ -152,6 +155,7 @@ Type
     Procedure Edit9Change(Sender: TObject);
     Procedure FormCloseQuery(Sender: TObject; Var CanClose: Boolean);
     Procedure FormCreate(Sender: TObject);
+    Procedure FormDestroy(Sender: TObject);
     Procedure FormDropFiles(Sender: TObject; Const FileNames: Array Of String);
     Procedure Image1MouseDown(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Integer);
@@ -174,11 +178,31 @@ Type
     { private declarations }
     Ani: TOpenGL_Animation;
     fFilename: String;
-    Procedure AniToLCL();
+    FSavedAngleOffset: Single;
+    FRefreshingSprite: Boolean;
+    FMCPServer: TAnimationEditorMCPServer;
+    Function GetEditorAnimation: TOpenGL_Animation;
+    Function AnimationChanged: Boolean;
+    Function NewAnimation(DiscardChanges: Boolean; Out Error: String): Boolean;
+    Function ImportPNG(Index: Integer; Data: TStream; Out Error: String): Boolean;
+    Function LoadSheet(Index: Integer; Data: TStream; Const Extension: String;
+      AllowDependents: Boolean; Out Error: String): Boolean;
+    Procedure SetSheetRect(Var Sprite: TAniSprite; Const Area: TRect);
+    Function ConfigureRange(Index, FrameOffset, FrameCount, FramesPerRow, FramesPerCol: Integer;
+      Out Error: String): Boolean;
+    Function AppendDerivedRange(FrameOffset: Integer; Out Error: String): Boolean;
+    Function BuildPreview(Index: Integer; Out Error: String): Boolean;
+    Function SetAngleOffset(Degrees: Single; Out Error: String): Boolean;
+    Function ValidateFrameWindow(Const Sprite: TAniSprite; Sheet: TBitmap; Out Error: String): Boolean;
+    Procedure InheritRangeSettings(Var Sprite: TAniSprite; Const Source: TAniSprite);
+    Procedure RefreshPreviewAngle;
+    Procedure RequestPreviewUpdate;
+{$IFDEF LCLGTK3}
+    Function PreviewIsAnimated: Boolean;
+{$ENDIF}
+    Procedure AniToLCL(SelectedIndex: Integer = -1);
     Procedure GuessZoom;
     Procedure LoadAniFile(Const Filename: String);
-  public
-    { public declarations }
   End;
 
 Var
@@ -191,7 +215,7 @@ Implementation
 
 {$R *.lfm}
 
-Uses math, LCLType, IntfGraphics, GraphType
+Uses math, Types, LCLType, IntfGraphics, GraphType
   , Unit2 // Preview
   , uopengl_spriteengine
   , ugraphics
@@ -219,6 +243,8 @@ End;
 {$ENDIF}
 
 Procedure TForm1.OpenGLControl1MakeCurrent(Sender: TObject; Var Allow: boolean);
+Var
+  Error: String;
 Begin
   If allowcnt > 2 Then Begin
     exit;
@@ -259,14 +285,14 @@ Begin
     OpenGL_GraphikEngine_InitializeShaderSystem;
     OpenGL_ShaderPrimitives_InitializeShaderSystem;
 {$ENDIF}
-    Ani := TOpenGL_Animation.Create;
     // Der Anwendung erlauben zu Rendern.
     Initialized := True;
 {$IFNDEF LEGACYMODE}
     ReActivateKHRDebug; // Reenable KHRDebug
 {$ENDIF}
     OpenGLControl1Resize(Nil);
-    MenuItem2Click(Nil); // New
+    If Not NewAnimation(False, Error) Then
+      MessageDlg('Animation Editor', Error, mtError, [mbOK], 0);
 
     If Form1ShowOnce Then Begin
       Form1ShowOnce := false;
@@ -323,7 +349,10 @@ Begin
   ResetShaderTransform;
 {$ENDIF}
   exit2d;
+  // GTK3 flushes after OnPaint; SwapBuffers would queue another render.
+{$IFNDEF LCLGTK3}
   OpenGLControl1.SwapBuffers;
+{$ENDIF}
 End;
 
 Procedure TForm1.OpenGLControl1Resize(Sender: TObject);
@@ -358,24 +387,44 @@ Begin
 End;
 
 Procedure TForm1.ScrollBar1Change(Sender: TObject);
-  Function mod2(value: Single): Single;
-  Begin
-    result := value;
-    While result > 360 Do
-      result := result - 360;
-    While result < 0 Do
-      result := result + 360;
-  End;
+Var
+  Angle: Single;
 Begin
-  //  label3.caption := format('= %d', [ScrollBar1.Position + round(strtofloatdef(edit2.text, 0.0))]);
-  If assigned(ani) Then Ani.AngleOffset := strtofloatdef(edit2.text, 0.0);
-  label3.caption := format('= %d -> %0.1f = ', [ScrollBar1.Position, mod2(ScrollBar1.Position + strtofloatdef(edit2.text, 0.0))]);
+  If (Sender = Edit2) And Assigned(Ani) And TryStrToFloat(Edit2.Text, Angle) And
+    Not IsNan(Angle) And Not IsInfinite(Angle) Then Ani.AngleOffset := Angle;
+  RefreshPreviewAngle;
+End;
+
+Function TForm1.SetAngleOffset(Degrees: Single; Out Error: String): Boolean;
+Begin
+  Result := Assigned(GetEditorAnimation());
+  If Not Result Then Begin
+    Error := 'The Animation Editor is not ready.';
+    Exit;
+  End;
+  Ani.AngleOffset := Degrees;
+  Edit2.Text := FloatToStr(Degrees);
+  RefreshPreviewAngle;
+  Error := '';
+End;
+
+Procedure TForm1.RefreshPreviewAngle;
+Var
+  Angle: Single;
+Begin
+  Angle := ScrollBar1.Position;
+  If Assigned(Ani) Then Angle := Angle + Ani.AngleOffset;
+  Angle := Frac(Angle / 360.0) * 360.0;
+  If Angle < 0 Then Angle := Angle + 360;
+  Label3.Caption := Format('= %d -> %0.1f = ', [ScrollBar1.Position, Angle]);
   PaintBox1.Invalidate;
+  RequestPreviewUpdate;
 End;
 
 Procedure TForm1.ScrollBar2Change(Sender: TObject);
 Begin
   label16.caption := format('= %0.1f', [ScrollBar2.Position / 10]);
+  RequestPreviewUpdate;
 End;
 
 Procedure TForm1.Shape1MouseUp(Sender: TObject; Button: TMouseButton;
@@ -384,13 +433,19 @@ Begin
   If button = mbleft Then Begin
     If ColorDialog1.Execute Then Begin
       Shape1.Brush.Color := ColorDialog1.Color;
+      RequestPreviewUpdate;
     End;
   End;
 End;
 
 Procedure TForm1.FormCreate(Sender: TObject);
+Var
+  I, DigitIndex, Port: Integer;
+  StartMCP: Boolean;
+  PortText, aVersion, MCPError: String;
 Begin
-  defcaption := 'Animation Editor ver. 0.10 by Corpsman';
+  aVersion := '0.11';
+  defcaption := 'Animation Editor ver. ' + aVersion + ' by Corpsman';
   caption := defcaption;
   Application.Title := Caption;
   edit2.text := format('%0.1f', [0.0]);
@@ -419,6 +474,54 @@ Begin
   Constraints.MinWidth := Width;
   Constraints.MaxHeight := Height;
   Constraints.MaxWidth := Width;
+
+
+  StartMCP := False;
+  Port := AnimationEditorDefaultMCPPort;
+  I := 1;
+  While I <= ParamCount Do Begin
+    If ParamStr(I) = '-mcp' Then
+      StartMCP := True
+    Else If ParamStr(I) = '-port' Then Begin
+      Inc(I);
+      PortText := ParamStr(I);
+      DigitIndex := 1;
+      While (DigitIndex <= Length(PortText)) And (PortText[DigitIndex] In ['0'..'9']) Do
+        Inc(DigitIndex);
+      If (PortText = '') Or (DigitIndex <= Length(PortText)) Or
+        Not TryStrToInt(PortText, Port) Or (Port < 1) Or (Port > High(Word)) Then Begin
+        MessageDlg('Invalid command-line option', '-port requires a decimal port number from 1 to 65535.',
+          mtError, [mbOK], 0);
+        Exit;
+      End;
+    End;
+    Inc(I);
+  End;
+  If StartMCP Then Begin
+    FMCPServer := TAnimationEditorMCPServer.Create(LTCPComponent1, @GetEditorAnimation,
+      @AnimationChanged, @NewAnimation, @ImportPNG, @ConfigureRange, @AppendDerivedRange,
+      @BuildPreview, @SetAngleOffset);
+    If Not FMCPServer.Start(aVersion, Port, MCPError) Then Begin
+      FreeAndNil(FMCPServer);
+      MessageDlg('MCP server not started', MCPError, mtError, [mbOK], 0);
+    End;
+  End;
+End;
+
+Function TForm1.GetEditorAnimation: TOpenGL_Animation;
+Begin
+  Result := Nil;
+  If Initialized Then Result := Ani;
+End;
+
+Function TForm1.AnimationChanged: Boolean;
+Begin
+  Result := Assigned(Ani) And (Ani.Changed Or (Ani.AngleOffset <> FSavedAngleOffset));
+End;
+
+Procedure TForm1.FormDestroy(Sender: TObject);
+Begin
+  FreeAndNil(FMCPServer);
 End;
 
 Procedure TForm1.FormDropFiles(Sender: TObject; Const FileNames: Array Of String
@@ -502,12 +605,12 @@ End;
 
 Procedure TForm1.Button1Click(Sender: TObject);
 Begin
-  // Add Range
+  If Ani.SpriteCount >= 360 Then Begin
+    ShowMessage('A maximum of 360 angle ranges is supported.');
+    Exit;
+  End;
   Ani.AddRange();
-  // LCL schon mal hin Faken, damit das nachher passt ;)
-  ListBox1.Items.add('');
-  ListBox1.ItemIndex := ListBox1.Items.Count - 1;
-  AniToLCL();
+  AniToLCL(Ani.SpriteCount - 1);
 End;
 
 Procedure TForm1.Button2Click(Sender: TObject);
@@ -526,108 +629,276 @@ End;
 
 Procedure TForm1.Button3Click(Sender: TObject);
 Var
-  p: TPortableNetworkGraphic;
-  s: TAniSprite;
-  b, b2: TBitmap;
-  Source, Dest: TLazIntfImage;
-  oi, i, j: Integer;
-  DestColor, CurColor: TFPColor;
-  newRect, oldRect: TRect;
+  Data: TFileStream;
+  Index, I: Integer;
+  OldRect, NewRect: TRect;
+  Sprite: TAniSprite;
+  Error: String;
 Begin
-  // Load Image for Sprite
-  If ListBox1.ItemIndex = -1 Then exit;
-  If OpenPictureDialog1.Execute Then Begin
-    oldrect := rect(0, 0, 0, 0);
-    newRect := Rect(0, 0, 0, 0);
-    s := ani.Sprite[ListBox1.ItemIndex];
-    Case lowercase(extractfileext(OpenPictureDialog1.FileName)) Of
-      '.bmp': Begin
-          If assigned(s.AlphaMask) Then s.AlphaMask.free;
-          s.AlphaMask := Nil;
-          If Not assigned(s.Bitmap) Then s.Bitmap := TBitmap.Create;
-          s.Bitmap.LoadFromFile(OpenPictureDialog1.FileName);
-          oldRect := s.rect;
-          s.Rect := Rect(0, 0, s.Bitmap.Width, s.Bitmap.Height);
-          newRect := s.Rect;
-          ani.Sprite[ListBox1.ItemIndex] := s;
-        End;
-      '.png': Begin
-          // laden des PNG und aufsplitten des Bildes in "Bild" und "Alphamaske"
-          p := TPortableNetworkGraphic.Create;
-          p.LoadFromFile(OpenPictureDialog1.FileName);
-          b := TBitmap.Create;
-          b.Assign(p);
-          b2 := TBitmap.Create;
-          b2.Width := b.Width;
-          b2.Height := b.Height;
-          Source := TLazIntfImage.Create(0, 0);
-          Source.LoadFromBitmap(b.Handle, b.MaskHandle);
-          Dest := TLazIntfImage.Create(0, 0);
-          Dest.LoadFromBitmap(b2.Handle, b2.MaskHandle);
-          For i := 0 To b.Width - 1 Do Begin
-            For j := 0 To b.Height - 1 Do Begin
-              // Separieren des Alpha Kanals
-              CurColor := Source.Colors[i, j];
-              (*
-               * So Drehen dass Schwarz = Transparent
-               *                Weiß = Opak
-               *)
-              DestColor.red := (255 - CurColor.alpha Div 256) * 256;
-              DestColor.green := (255 - CurColor.alpha Div 256) * 256;
-              DestColor.blue := (255 - CurColor.alpha Div 256) * 256;
-              DestColor.alpha := 255 * 256;
-              Dest.Colors[i, j] := DestColor;
-              // Reset des Alpha Kanals in der Quelle
-              CurColor.alpha := 255 * 256;
-              Source.Colors[i, j] := CurColor;
-            End;
-          End;
-          b.LoadFromIntfImage(source);
-          b2.LoadFromIntfImage(dest);
-          Source.Free;
-          Dest.free;
-          s.Bitmap := b;
-          s.AlphaMask := b2;
-          oldRect := s.rect;
-          s.Rect := Rect(0, 0, s.Bitmap.Width, s.Bitmap.Height);
-          newRect := s.Rect;
-          s.AlphaImage := true;
-          ani.Sprite[ListBox1.ItemIndex] := s;
-        End;
-    Else Begin
-        showmessage('Error, filetype not jet supported.');
+  Index := ListBox1.ItemIndex;
+  If (Index < 0) Or Not OpenPictureDialog1.Execute Then Exit;
+  OldRect := Ani.Sprite[Index].Rect;
+  Try
+    Data := TFileStream.Create(OpenPictureDialog1.FileName, fmOpenRead Or fmShareDenyWrite);
+    Try
+      If Not LoadSheet(Index, Data, LowerCase(ExtractFileExt(OpenPictureDialog1.FileName)), True, Error) Then Begin
+        MessageDlg('Could not load image', Error, mtError, [mbOK], 0);
+        Exit;
+      End;
+    Finally
+      Data.Free;
+    End;
+  Except
+    On E: EFOpenError Do Begin
+      MessageDlg('Could not load image', E.Message, mtError, [mbOK], 0);
+      Exit;
+    End;
+  End;
+  NewRect := Ani.Sprite[Index].Rect;
+  If ((OldRect.Right <> NewRect.Right) Or (OldRect.Bottom <> NewRect.Bottom)) And
+    (Index + 1 < Ani.SpriteCount) And Ani.Sprite[Index + 1].Derived And
+    (ID_YES = Application.MessageBox('The image dimension changed, would you like to apply this dimension to all its derivatives?', 'Question', MB_YESNO Or MB_ICONQUESTION)) Then Begin
+    For I := Index + 1 To Ani.SpriteCount - 1 Do Begin
+      Sprite := Ani.Sprite[I];
+      If Not Sprite.Derived Then Break;
+      SetSheetRect(Sprite, NewRect);
+      Ani.Sprite[I] := Sprite;
+    End;
+  End;
+End;
+
+Function TForm1.ImportPNG(Index: Integer; Data: TStream; Out Error: String): Boolean;
+Begin
+  Result := LoadSheet(Index, Data, '.png', False, Error);
+End;
+
+Procedure TForm1.SetSheetRect(Var Sprite: TAniSprite; Const Area: TRect);
+Begin
+  Sprite.Rect := Area;
+  Sprite.Width := (Area.Right - Area.Left) Div Max(1, Sprite.FramesPerRow);
+  Sprite.Height := (Area.Bottom - Area.Top) Div Max(1, Sprite.FramesPerCol);
+End;
+
+Function TForm1.ValidateFrameWindow(Const Sprite: TAniSprite; Sheet: TBitmap;
+  Out Error: String): Boolean;
+Var
+  Capacity: Int64;
+Begin
+  Result := False;
+  Error := 'Load a source image before configuring or building this range.';
+  If Not Assigned(Sheet) Then Exit;
+  Error := 'The subrectangle must be nonempty and within the source image.';
+  With Sprite.Rect Do
+    If (Left < 0) Or (Top < 0) Or (Right > Sheet.Width) Or (Bottom > Sheet.Height) Or
+      (Right <= Left) Or (Bottom <= Top) Then Exit;
+  Error := 'Frame grid and render dimensions must be positive, and the grid must fit the subrectangle.';
+  If (Sprite.FramesPerRow < 1) Or (Sprite.FramesPerCol < 1) Or
+    (Sprite.FramesPerRow > Sprite.Rect.Right - Sprite.Rect.Left) Or
+    (Sprite.FramesPerCol > Sprite.Rect.Bottom - Sprite.Rect.Top) Or
+    (Sprite.Width < 1) Or (Sprite.Height < 1) Then Exit;
+  Capacity := Int64(Sprite.FramesPerRow) * Sprite.FramesPerCol;
+  Error := 'The frame offset and count must select frames within the grid.';
+  If (Sprite.FrameOffset < 0) Or (Sprite.FrameCount < 1) Or
+    (Int64(Sprite.FrameOffset) + Sprite.FrameCount > Capacity) Then Exit;
+  Error := 'Frame duration must be positive.';
+  If Sprite.TimePerFrame < 1 Then Exit;
+  Error := '';
+  Result := True;
+End;
+
+Function TForm1.ConfigureRange(Index, FrameOffset, FrameCount, FramesPerRow,
+  FramesPerCol: Integer; Out Error: String): Boolean;
+Var
+  Sprite, Dependent: TAniSprite;
+  Sheet: TBitmap;
+  I, Last: Integer;
+Begin
+  Result := False;
+  Error := 'The Animation Editor is not ready.';
+  If Not Assigned(GetEditorAnimation()) Then Exit;
+  Error := 'Range index is out of bounds.';
+  If (Index < 0) Or (Index >= Ani.SpriteCount) Then Exit;
+  Sprite := Ani.Sprite[Index];
+  If FramesPerRow <> 0 Then Begin
+    Error := 'Set the frame grid on the source range, not a derived range.';
+    If Sprite.Derived Then Exit;
+    Sprite.FramesPerRow := FramesPerRow;
+    Sprite.FramesPerCol := FramesPerCol;
+    SetSheetRect(Sprite, Sprite.Rect);
+  End;
+  Sprite.FrameOffset := FrameOffset;
+  Sprite.FrameCount := FrameCount;
+  Sheet := Ani.GetBitmapOf(Index);
+  If Not ValidateFrameWindow(Sprite, Sheet, Error) Then Exit;
+  Last := Index;
+  While Not Sprite.Derived And (Last + 1 < Ani.SpriteCount) And Ani.Sprite[Last + 1].Derived Do Begin
+    Inc(Last);
+    If FramesPerRow <> 0 Then Begin
+      Dependent := Ani.Sprite[Last];
+      InheritRangeSettings(Dependent, Sprite);
+      If Not ValidateFrameWindow(Dependent, Sheet, Error) Then Begin
+        Error := Format('Range %d: %s', [Last, Error]);
+        Exit;
       End;
     End;
-    If ((oldRect.Right <> newRect.Right) Or
-      (oldRect.Bottom <> newRect.Bottom)) And (Ani.SpriteCount > 1) Then Begin
-      If ID_YES = Application.MessageBox('The image dimension changed, would you like to apply this dimension to all its derivatives?', 'Question', MB_YESNO Or MB_ICONQUESTION) Then Begin
-        oi := ListBox1.ItemIndex;
-        AniToLCL();
-        Button4.Click; // übernehmen der Dimensionen
-        Button5.Click; // Textur neu erstellen
-        For i := ListBox1.ItemIndex + 1 To ani.SpriteCount - 1 Do Begin
-          s := ani.Sprite[i];
-          If s.Derived Then Begin
-            s.Rect := newRect;
-            ani.Sprite[i] := s;
-            ListBox1.ItemIndex := i;
-            edit3.text := inttostr(newRect.Top);
-            edit4.text := inttostr(newRect.Right);
-            edit5.text := inttostr(newRect.Bottom);
-            edit6.text := inttostr(newRect.Left);
-            Button4.Click; // übernehmen der Dimensionen
-            Button5.Click; // Textur neu erstellen
-          End
-          Else Begin
-            // Keine weiteren Abgeleiteten mehr -> Raus
-            break;
+  End;
+  For I := Index To Last Do
+    If Ani.Sprite[I].SpriteIndex <> SpriteIndexInvalid Then Begin
+      Error := 'The OpenGL context is not available to invalidate the previous preview.';
+      If Not OpenGLControl1.MakeCurrent Then Exit;
+      Break;
+    End;
+  For I := Last Downto Index Do
+    Ani.RemoveOpenGLData(I, I = Index);
+  Sprite.SpriteIndex := SpriteIndexInvalid;
+  Ani.Sprite[Index] := Sprite;
+  If FramesPerRow <> 0 Then
+    For I := Index + 1 To Last Do Begin
+      Dependent := Ani.Sprite[I];
+      InheritRangeSettings(Dependent, Sprite);
+      Ani.Sprite[I] := Dependent;
+    End;
+  AniToLCL;
+  Error := '';
+  Result := True;
+End;
+
+Procedure TForm1.InheritRangeSettings(Var Sprite: TAniSprite; Const Source: TAniSprite);
+Begin
+  Sprite.AlphaImage := Source.AlphaImage;
+  Sprite.Width := Source.Width;
+  Sprite.Height := Source.Height;
+  Sprite.FramesPerRow := Source.FramesPerRow;
+  Sprite.FramesPerCol := Source.FramesPerCol;
+  Sprite.TimePerFrame := Source.TimePerFrame;
+End;
+
+Function TForm1.AppendDerivedRange(FrameOffset: Integer; Out Error: String): Boolean;
+Var
+  Sprite, Source: TAniSprite;
+  Index: Integer;
+Begin
+  Result := False;
+  Error := 'The Animation Editor is not ready.';
+  If Not Assigned(GetEditorAnimation()) Then Exit;
+  Index := Ani.SpriteCount;
+  Error := 'A maximum of 360 angle ranges is supported.';
+  If Index >= 360 Then Exit;
+  Source := Ani.Sprite[Ani.GetDerivedIndexOf(Index - 1)];
+  Sprite := Source;
+  Sprite.FrameOffset := FrameOffset;
+  If Not ValidateFrameWindow(Sprite, Source.Bitmap, Error) Then Exit;
+  Ani.AddRange;
+  Sprite := Ani.Sprite[Index];
+  InheritRangeSettings(Sprite, Source);
+  Sprite.Derived := True;
+  Sprite.Rect := Source.Rect;
+  Sprite.FrameCount := Source.FrameCount;
+  Sprite.FrameOffset := FrameOffset;
+  Ani.Sprite[Index] := Sprite;
+  AniToLCL(Index);
+  Result := True;
+End;
+
+Function TForm1.LoadSheet(Index: Integer; Data: TStream; Const Extension: String;
+  AllowDependents: Boolean; Out Error: String): Boolean;
+Var
+  PNG: TPortableNetworkGraphic;
+  Bitmap, Mask, OldBitmap, OldMask: TBitmap;
+  Source, Dest: TLazIntfImage;
+  Sprite: TAniSprite;
+  X, Y, I, Last: Integer;
+  Pixel, MaskColor: TFPColor;
+Begin
+  Result := False;
+  Error := 'The Animation Editor is not ready.';
+  If Not Assigned(GetEditorAnimation()) Then Exit;
+  Error := 'Range index is out of bounds.';
+  If (Index < 0) Or (Index >= Ani.SpriteCount) Then Exit;
+  Error := 'Load the sheet into the source range, not a derived range.';
+  If Ani.Sprite[Index].Derived Then Exit;
+  Last := Index;
+  While (Last + 1 < Ani.SpriteCount) And Ani.Sprite[Last + 1].Derived Do
+    Inc(Last);
+  Error := 'Replacing this sheet through MCP would affect derived ranges.';
+  If (Last > Index) And Not AllowDependents Then Exit;
+  Error := 'Only PNG and BMP images are supported.';
+  If (Extension <> '.png') And (Extension <> '.bmp') Then Exit;
+
+  Bitmap := TBitmap.Create;
+  Mask := Nil;
+  PNG := Nil;
+  Source := Nil;
+  Dest := Nil;
+  Try
+    Try
+      If Extension = '.png' Then Begin
+        PNG := TPortableNetworkGraphic.Create;
+        PNG.LoadFromStream(Data);
+        Source := PNG.CreateIntfImage;
+        Dest := TLazIntfImage.Create(0, 0, [riqfRGB]);
+        Dest.SetSize(Source.Width, Source.Height);
+        For Y := 0 To Source.Height - 1 Do
+          For X := 0 To Source.Width - 1 Do Begin
+            Pixel := Source.Colors[X, Y];
+            MaskColor.Red := (255 - (Pixel.Alpha Shr 8)) Shl 8;
+            MaskColor.Green := MaskColor.Red;
+            MaskColor.Blue := MaskColor.Red;
+            MaskColor.Alpha := $FFFF;
+            Dest.Colors[X, Y] := MaskColor;
+            Pixel.Alpha := $FFFF;
+            Source.Colors[X, Y] := Pixel;
           End;
-        End;
-        ListBox1.ItemIndex := oi;
+        Bitmap.LoadFromIntfImage(Source);
+        Mask := TBitmap.Create;
+        Mask.LoadFromIntfImage(Dest);
+      End
+      Else
+        Bitmap.LoadFromStream(Data);
+    Except
+      On E: EInvalidGraphic Do Begin
+        Error := E.Message;
+        Exit;
+      End;
+      On E: FPImageException Do Begin
+        Error := E.Message;
+        Exit;
+      End;
+      On E: EStreamError Do Begin
+        Error := E.Message;
+        Exit;
       End;
     End;
-    AniToLCL();
-    Button4.Click; // übernehmen der Dimensionen
+    Error := 'Image has no pixels.';
+    If (Bitmap.Width = 0) Or (Bitmap.Height = 0) Then Exit;
+    If Ani.Sprite[Index].SpriteIndex <> SpriteIndexInvalid Then Begin
+      Error := 'The OpenGL context is not available to invalidate the previous preview.';
+      If Not OpenGLControl1.MakeCurrent Then Exit;
+    End;
+    For I := Last Downto Index Do
+      Ani.RemoveOpenGLData(I, I = Index);
+    Sprite := Ani.Sprite[Index];
+    OldBitmap := Sprite.Bitmap;
+    OldMask := Sprite.AlphaMask;
+    Sprite.Bitmap := Bitmap;
+    Sprite.AlphaMask := Mask;
+    If Assigned(Mask) Then Sprite.AlphaImage := True;
+    SetSheetRect(Sprite, Rect(0, 0, Bitmap.Width, Bitmap.Height));
+    Ani.Sprite[Index] := Sprite;
+    Bitmap := Nil;
+    Mask := Nil;
+    OldBitmap.Free;
+    OldMask.Free;
+    ListBox1.ItemIndex := Index;
+    AniToLCL;
+    Error := '';
+    Result := True;
+  Finally
+    Dest.Free;
+    Source.Free;
+    PNG.Free;
+    Mask.Free;
+    Bitmap.Free;
   End;
 End;
 
@@ -663,13 +934,55 @@ Begin
 End;
 
 Procedure TForm1.Button5Click(Sender: TObject);
+Var
+  Error: String;
 Begin
-  ani.RemoveOpenGLData(ListBox1.ItemIndex, true); // Löschen der OpenGL-Textur, damit diese bei Änderung ggf neu geladen werden kann.
-  If Not ani.CreateOpenGLData(ListBox1.ItemIndex) Then Begin
-    showmessage('Error could not create OpenGL preview:' + LineEnding + ani.LastError);
-    exit;
+  If Not BuildPreview(ListBox1.ItemIndex, Error) Then
+    ShowMessage('Error could not create OpenGL preview:' + LineEnding + Error);
+End;
+
+Function TForm1.BuildPreview(Index: Integer; Out Error: String): Boolean;
+Var
+  SourceIndex, I: Integer;
+  Sprite, Dependent: TAniSprite;
+  Sheet: TBitmap;
+Begin
+  Result := False;
+  Error := 'The Animation Editor is not ready.';
+  If Not Assigned(GetEditorAnimation()) Then Exit;
+  Error := 'Range index is out of bounds.';
+  If (Index < 0) Or (Index >= Ani.SpriteCount) Then Exit;
+  Sprite := Ani.Sprite[Index];
+  SourceIndex := Ani.GetDerivedIndexOf(Index);
+  Sheet := Ani.Sprite[SourceIndex].Bitmap;
+  If Not ValidateFrameWindow(Sprite, Sheet, Error) Then Exit;
+  Error := 'Build the source range preview before building a derived range.';
+  If Sprite.Derived And (Ani.Sprite[SourceIndex].SpriteIndex = SpriteIndexInvalid) Then Exit;
+  If Not Sprite.Derived Then Begin
+    For I := Index + 1 To Ani.SpriteCount - 1 Do Begin
+      Dependent := Ani.Sprite[I];
+      If Not Dependent.Derived Then Break;
+      If Dependent.SpriteIndex = SpriteIndexInvalid Then Continue;
+      InheritRangeSettings(Dependent, Sprite);
+      If Not ValidateFrameWindow(Dependent, Sheet, Error) Then Begin
+        Error := Format('Range %d: %s', [I, Error]);
+        Exit;
+      End;
+    End;
   End;
-  GuessZoom;
+  Error := 'The OpenGL context is not available.';
+  If Not OpenGLControl1.MakeCurrent Then Exit;
+  Ani.RemoveOpenGLData(Index, True);
+  If Not Ani.CreateOpenGLData(Index) Then Begin
+    Error := Format('Range %d: %s', [Index, Ani.LastError]);
+    RequestPreviewUpdate;
+    Exit;
+  End;
+  AniToLCL;
+  If ListBox1.ItemIndex = Index Then GuessZoom;
+  RequestPreviewUpdate;
+  Error := '';
+  Result := True;
 End;
 
 Procedure TForm1.Button6Click(Sender: TObject);
@@ -685,6 +998,7 @@ Var
   SColor, AColor: TFPColor;
   i, j: Integer;
 Begin
+  // Export
   i := ani.GetDerivedIndexOf(ListBox1.ItemIndex);
   If assigned(ani.Sprite[i].Bitmap) Then Begin
     If assigned(ani.Sprite[i].AlphaMask) Then Begin
@@ -756,6 +1070,7 @@ Procedure TForm1.Button8Click(Sender: TObject);
 Var
   b: TBitmap;
 Begin
+  // Show Preview image
   b := Ani.GetFirstBitmap();
   form2.LoadPreview(b);
   b.free;
@@ -764,6 +1079,7 @@ End;
 
 Procedure TForm1.Button9Click(Sender: TObject);
 Begin
+  // Remove unused subimages
   If ID_YES = application.MessageBox('Removing unused subimages will delete content of all images, this can not be undone. Do this only at the very end of the creating process and have a bakup of the images in case you want to extend your animation at a later point. Are you shure you want to continue ?', 'Warning', MB_YESNO Or MB_ICONEXCLAMATION) Then Begin
     If Ani.RemoveUnusedSubImagex() Then Begin
       AniToLCL();
@@ -780,6 +1096,7 @@ Var
   b: TBitmap;
   di: integer;
 Begin
+  If FRefreshingSprite Then Exit;
   If ListBox1.ItemIndex > 0 Then Begin
     s := ani.Sprite[ListBox1.ItemIndex];
     If CheckBox1.Checked Then Begin
@@ -796,13 +1113,8 @@ Begin
         If assigned(b) Then Begin
           s.Rect := Rect(0, 0, b.Width, b.Height);
           di := ani.GetDerivedIndexOf(ListBox1.ItemIndex);
-          s.AlphaImage := ani.Sprite[di].AlphaImage;
-          s.Width := ani.Sprite[di].Width;
-          s.Height := ani.Sprite[di].Height;
+          InheritRangeSettings(s, Ani.Sprite[di]);
           s.FrameCount := ani.Sprite[di].FrameCount;
-          s.FramesPerCol := ani.Sprite[di].FramesPerCol;
-          s.FramesPerRow := ani.Sprite[di].FramesPerRow;
-          s.TimePerFrame := ani.Sprite[di].TimePerFrame;
         End
         Else Begin
           s.rect := rect(0, 0, 0, 0);
@@ -821,7 +1133,7 @@ Var
   sa: TAniSprite;
 Begin
   // Set Alpha Image
-  If ListBox1.ItemIndex = -1 Then exit;
+  If FRefreshingSprite Or (ListBox1.ItemIndex = -1) Then Exit;
   sa := ani.Sprite[ListBox1.ItemIndex];
   If sa.AlphaImage <> CheckBox2.Checked Then Begin
     sa.AlphaImage := CheckBox2.Checked;
@@ -834,6 +1146,7 @@ Var
   s: TAniSprite;
   st: String;
 Begin
+  If FRefreshingSprite Or (ListBox1.ItemIndex = -1) Then Exit;
   s := Ani.Sprite[ListBox1.ItemIndex];
   s.FramesPerCol := strtointdef(Tedit(Sender).Text, s.FramesPerCol);
   Ani.Sprite[ListBox1.ItemIndex] := s;
@@ -849,6 +1162,7 @@ Var
   s: TAniSprite;
   st: String;
 Begin
+  If FRefreshingSprite Or (ListBox1.ItemIndex = -1) Then Exit;
   s := Ani.Sprite[ListBox1.ItemIndex];
   s.FramesPerRow := strtointdef(Tedit(Sender).Text, s.FramesPerRow);
   Ani.Sprite[ListBox1.ItemIndex] := s;
@@ -863,6 +1177,7 @@ Procedure TForm1.Edit12Change(Sender: TObject);
 Var
   s: TAniSprite;
 Begin
+  If FRefreshingSprite Or (ListBox1.ItemIndex = -1) Then Exit;
   s := Ani.Sprite[ListBox1.ItemIndex];
   s.TimePerFrame := strtointdef(Tedit(Sender).Text, s.TimePerFrame);
   Ani.Sprite[ListBox1.ItemIndex] := s;
@@ -872,6 +1187,7 @@ Procedure TForm1.Edit13Change(Sender: TObject);
 Var
   s: TAniSprite;
 Begin
+  If FRefreshingSprite Or (ListBox1.ItemIndex = -1) Then Exit;
   s := Ani.Sprite[ListBox1.ItemIndex];
   s.FrameOffset := strtointdef(Tedit(Sender).Text, s.FrameOffset);
   Ani.Sprite[ListBox1.ItemIndex] := s;
@@ -881,6 +1197,7 @@ Procedure TForm1.Edit1Change(Sender: TObject);
 Var
   s: TAniSprite;
 Begin
+  If FRefreshingSprite Or (ListBox1.ItemIndex = -1) Then Exit;
   s := Ani.Sprite[ListBox1.ItemIndex];
   s.Name := Edit1.text;
   Ani.Sprite[ListBox1.ItemIndex] := s;
@@ -896,6 +1213,7 @@ Procedure TForm1.Edit7Change(Sender: TObject);
 Var
   s: TAniSprite;
 Begin
+  If FRefreshingSprite Or (ListBox1.ItemIndex = -1) Then Exit;
   s := Ani.Sprite[ListBox1.ItemIndex];
   s.Width := strtointdef(Tedit(Sender).Text, s.Width);
   Ani.Sprite[ListBox1.ItemIndex] := s;
@@ -905,6 +1223,7 @@ Procedure TForm1.Edit8Change(Sender: TObject);
 Var
   s: TAniSprite;
 Begin
+  If FRefreshingSprite Or (ListBox1.ItemIndex = -1) Then Exit;
   s := Ani.Sprite[ListBox1.ItemIndex];
   s.Height := strtointdef(Tedit(Sender).Text, s.Height);
   Ani.Sprite[ListBox1.ItemIndex] := s;
@@ -914,18 +1233,51 @@ Procedure TForm1.Edit9Change(Sender: TObject);
 Var
   s: TAniSprite;
 Begin
+  If FRefreshingSprite Or (ListBox1.ItemIndex = -1) Then Exit;
   s := Ani.Sprite[ListBox1.ItemIndex];
   s.FrameCount := strtointdef(Tedit(Sender).Text, s.FrameCount);
   Ani.Sprite[ListBox1.ItemIndex] := s;
 End;
 
 Procedure TForm1.MenuItem2Click(Sender: TObject);
+Var
+  DiscardChanges: Boolean;
+  Error: String;
 Begin
-  // New
-  ani.free;
-  ani := TOpenGL_Animation.Create;
+  DiscardChanges := AnimationChanged;
+  If DiscardChanges And
+    (MessageDlg('New animation', 'Discard the unsaved changes?', mtConfirmation, [mbYes, mbNo], 0) <> mrYes) Then Exit;
+  If Not NewAnimation(DiscardChanges, Error) Then
+    MessageDlg('Could not start a new animation', Error, mtError, [mbOK], 0);
+End;
+
+Function TForm1.NewAnimation(DiscardChanges: Boolean; Out Error: String): Boolean;
+Var
+  I: Integer;
+Begin
+  Result := False;
+  Error := 'The Animation Editor is not ready.';
+  If Not Initialized Then Exit;
+  Error := 'The animation has unsaved changes. Confirm discarding them before starting a new animation.';
+  If AnimationChanged And Not DiscardChanges Then Exit;
+  If Assigned(Ani) Then Begin
+    For I := 0 To Ani.SpriteCount - 1 Do
+      If Ani.Sprite[I].SpriteIndex <> SpriteIndexInvalid Then Begin
+        Error := 'The OpenGL context is not available to reset the preview.';
+        If Not OpenGLControl1.MakeCurrent Then Exit;
+        Break;
+      End;
+    For I := Ani.SpriteCount - 1 Downto 0 Do
+      Ani.RemoveOpenGLData(I, True);
+  End;
+  FreeAndNil(Ani);
+  Ani := TOpenGL_Animation.Create;
+  FSavedAngleOffset := Ani.AngleOffset;
   fFilename := '';
+  Caption := defcaption;
   AniToLCL;
+  Error := '';
+  Result := True;
 End;
 
 Procedure TForm1.MenuItem3Click(Sender: TObject);
@@ -938,6 +1290,8 @@ Begin
   If Not Ani.SaveToFile(fFileName) Then Begin
     ShowMessage('Error, could not store: ' + fFileName);
   End
+  Else
+    FSavedAngleOffset := Ani.AngleOffset;
 End;
 
 Procedure TForm1.MenuItem4Click(Sender: TObject);
@@ -946,6 +1300,7 @@ Begin
   If SaveDialog1.Execute Then Begin
     If Ani.SaveToFile(SaveDialog1.FileName) Then Begin
       fFilename := SaveDialog1.FileName;
+      FSavedAngleOffset := Ani.AngleOffset;
       caption := defcaption + ': ' + ExtractFileName(fFilename);
     End
     Else Begin
@@ -973,6 +1328,34 @@ Begin
   Close;
 End;
 
+Procedure TForm1.RequestPreviewUpdate;
+Begin
+{$IFDEF LCLGTK3}
+  If Initialized Then Timer1.Enabled := true;
+{$ENDIF}
+End;
+
+{$IFDEF LCLGTK3}
+
+Function TForm1.PreviewIsAnimated: Boolean;
+Var
+  Angle, i: Integer;
+  Sprite: TAniSprite;
+Begin
+  // Match the first angle range used by Ani.Render, not the selected list item.
+  Angle := Round(ScrollBar1.Position + Ani.AngleOffset) Mod 360;
+  If Angle < 0 Then Inc(Angle, 360);
+  For i := 0 To Ani.SpriteCount - 1 Do Begin
+    Sprite := Ani.Sprite[i];
+    If (Angle >= Sprite.StartAngle) And (Angle <= Sprite.EndAngle) Then Begin
+      If Sprite.SpriteIndex = SpriteIndexInvalid Then Exit(false);
+      Exit(OpenGL_SpriteEngine.Sprite[Sprite.SpriteIndex].FrameCount > 1);
+    End;
+  End;
+  Result := false;
+End;
+{$ENDIF}
+
 Procedure TForm1.Timer1Timer(Sender: TObject);
 {$IFDEF DebuggMode}
 Var
@@ -986,6 +1369,7 @@ Begin
 {$ELSE}
 {$IFDEF LCLGTK3}
     OpenGLControl1.Invalidate;
+    If Not PreviewIsAnimated Then Timer1.Enabled := false;
 {$ELSE}
     // Why the heck does invalidate Not work under Linux ?
     OpenGLControl1.DoOnPaint;
@@ -1005,23 +1389,24 @@ Begin
   End;
 End;
 
-Procedure TForm1.AniToLCL();
+Procedure TForm1.AniToLCL(SelectedIndex: Integer);
 Var
-  liIndex, i: integer;
+  I: Integer;
 Begin
-  liIndex := ListBox1.ItemIndex;
+  If SelectedIndex < 0 Then SelectedIndex := ListBox1.ItemIndex;
   ListBox1.Items.Clear;
   For i := 0 To ani.SpriteCount - 1 Do Begin
     ListBox1.Items.add(ani.Sprite[i].Name);
   End;
-  If (liIndex >= 0) And (liIndex < ListBox1.Items.Count) Then Begin
-    ListBox1.ItemIndex := liIndex;
+  If (SelectedIndex >= 0) And (SelectedIndex < ListBox1.Items.Count) Then Begin
+    ListBox1.ItemIndex := SelectedIndex;
   End
   Else Begin
     ListBox1.ItemIndex := 0;
   End;
   ListBox1.Click; // Refresh des angezeigten Sprites
-  Edit2.Text := format('%0.3f', [ani.AngleOffset]);
+  Edit2.Text := FloatToStr(Ani.AngleOffset);
+  RefreshPreviewAngle;
 End;
 
 Procedure TForm1.GuessZoom;
@@ -1041,6 +1426,7 @@ Procedure TForm1.LoadAniFile(Const Filename: String);
 Begin
   If ani.LoadFromFile(FileName) Then Begin
     fFilename := FileName;
+    FSavedAngleOffset := Ani.AngleOffset;
     caption := defcaption + ': ' + ExtractFileName(fFilename);
     AniToLCL();
     ListBox1.ItemIndex := 0;
@@ -1048,6 +1434,7 @@ Begin
     GuessZoom();
   End
   Else Begin
+    RequestPreviewUpdate;
     showmessage('Error could not open file: ' + FileName + LineEnding + ani.LastError);
   End;
 End;
@@ -1055,48 +1442,67 @@ End;
 Procedure TForm1.ListBox1Click(Sender: TObject);
 Var
   sb, b, c: TBitmap;
+  Source, Dest: TLazIntfImage;
+  Area: TRect;
   Sprite: TAniSprite;
-  Derivedindex: integer;
+  Derivedindex, X, Y: Integer;
 Begin
   // Laden eines Sprites in die Vorschau
   If ListBox1.ItemIndex <> -1 Then Begin
     CheckBox1.Visible := ListBox1.ItemIndex > 0; // Show derived "option" if image is not the first in list
     Sprite := Ani.Sprite[ListBox1.ItemIndex];
-    CheckBox1.Checked := Sprite.Derived;
-    CheckBox2.Checked := Sprite.AlphaImage;
-    edit7.text := inttostr(Sprite.Width);
-    edit8.text := inttostr(Sprite.Height);
-    edit9.text := inttostr(Sprite.FrameCount);
-    edit10.text := inttostr(Sprite.FramesPerCol);
-    edit11.text := inttostr(Sprite.FramesPerRow);
-    edit12.text := inttostr(Sprite.TimePerFrame);
-    edit13.text := inttostr(Sprite.FrameOffset);
-
-    edit1.text := Sprite.Name;
+    FRefreshingSprite := True;
+    Try
+      CheckBox1.Checked := Sprite.Derived;
+      CheckBox2.Checked := Sprite.AlphaImage;
+      edit7.text := inttostr(Sprite.Width);
+      edit8.text := inttostr(Sprite.Height);
+      edit9.text := inttostr(Sprite.FrameCount);
+      edit10.text := inttostr(Sprite.FramesPerCol);
+      edit11.text := inttostr(Sprite.FramesPerRow);
+      edit12.text := inttostr(Sprite.TimePerFrame);
+      edit13.text := inttostr(Sprite.FrameOffset);
+      edit1.text := Sprite.Name;
+    Finally
+      FRefreshingSprite := False;
+    End;
     label6.caption := format('[%d..%d]', [Sprite.StartAngle, Sprite.EndAngle]);
     // Raus Suchen des "Abgeleiteten" Bildes
     sb := ani.GetBitmapOf(ListBox1.ItemIndex);
     If assigned(sb) Then Begin
-      b := TBitmap.Create;
-      b.Width := Sprite.Rect.Right - Sprite.Rect.Left;
-      b.Height := Sprite.Rect.Bottom - Sprite.Rect.Top;
       Derivedindex := ani.GetDerivedIndexOf(ListBox1.ItemIndex);
-      If assigned(Ani.Sprite[Derivedindex].AlphaMask) Then Begin
-        c := MulImage(sb, Ani.Sprite[Derivedindex].AlphaMask, true);
-{$IFDEF LCLGTK3}
-{$WARNING on date 2026.04.06 TCanvas.draw did not work with GTK3 -> Leaving an empty preview image}
-{$ENDIF}
-        b.Canvas.Draw(-Sprite.Rect.Left, -Sprite.Rect.Top, c);
-        c.free;
-      End
-      Else Begin
-{$IFDEF LCLGTK3}
-{$WARNING on date 2026.04.06 TCanvas.draw did not work with GTK3 -> Leaving an empty preview image}
-{$ENDIF}
-        b.Canvas.Draw(-Sprite.Rect.Left, -Sprite.Rect.Top, sb);
+      c := Nil;
+      Try
+        If Assigned(Ani.Sprite[Derivedindex].AlphaMask) Then
+          c := MulImage(sb, Ani.Sprite[Derivedindex].AlphaMask, True);
+        If Assigned(c) Then sb := c;
+        If Not IntersectRect(Area, Sprite.Rect, Rect(0, 0, sb.Width, sb.Height)) Then
+          Image1.Picture.Clear
+        Else If Area = Rect(0, 0, sb.Width, sb.Height) Then
+          Image1.Picture.Assign(sb)
+        Else Begin
+          // Direct pixel copy also works when GTK3 cannot draw onto a bitmap canvas.
+          Source := sb.CreateIntfImage;
+          Dest := Nil;
+          b := Nil;
+          Try
+            Dest := TLazIntfImage.Create(0, 0, [riqfRGB]);
+            Dest.SetSize(Area.Right - Area.Left, Area.Bottom - Area.Top);
+            For Y := 0 To Dest.Height - 1 Do
+              For X := 0 To Dest.Width - 1 Do
+                Dest.Colors[X, Y] := Source.Colors[Area.Left + X, Area.Top + Y];
+            b := TBitmap.Create;
+            b.LoadFromIntfImage(Dest);
+            Image1.Picture.Assign(b);
+          Finally
+            b.Free;
+            Dest.Free;
+            Source.Free;
+          End;
+        End;
+      Finally
+        c.Free;
       End;
-      Image1.Picture.Assign(b);
-      b.free;
       edit3.text := inttostr(Sprite.Rect.Top);
       edit6.text := inttostr(Sprite.Rect.Left);
       edit4.text := inttostr(Sprite.Rect.Right);
