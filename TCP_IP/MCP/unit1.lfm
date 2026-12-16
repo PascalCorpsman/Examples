@@ -1156,30 +1156,30 @@ object Form1: TForm1
   end
   object Label1: TLabel
     Left = 16
-    Height = 16
+    Height = 15
     Top = 280
-    Width = 111
+    Width = 104
     Caption = 'Active connections:'
   end
   object Label2: TLabel
     Left = 136
-    Height = 16
+    Height = 15
     Top = 280
-    Width = 39
+    Width = 34
     Caption = 'Label2'
   end
   object Label3: TLabel
     Left = 16
-    Height = 16
+    Height = 15
     Top = 304
-    Width = 57
+    Width = 50
     Caption = 'Requests:'
   end
   object Label4: TLabel
     Left = 136
-    Height = 16
+    Height = 15
     Top = 304
-    Width = 39
+    Width = 34
     Caption = 'Label4'
   end
   object Button1: TButton

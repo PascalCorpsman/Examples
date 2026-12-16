@@ -48,7 +48,17 @@ Install:
         Copy all Files in the Lazarus/components/delforlazarus/directory
         open the delforlazarus.lpk with the IDE and klick install.
 
-        via "Strg + D" you should be able to format the Code.
+        On IDE versions with the "Format Source" command, Delfor registers as
+        a Pascal source formatter. Use the IDE's shortcut (Ctrl+D by default
+        in the Lazarus key scheme). If you previously removed that shortcut
+        to work around a conflict, restore it in Editor > Key Mappings.
+        If you explicitly assigned Ctrl+D to "Pretty-Format File", remove
+        that assignment to avoid a duplicate binding.
+        When multiple formatters support the same file, Lazarus uses the first
+        registered match. "Pretty-Format File" always calls Delfor directly
+        and can be assigned its own shortcut.
+        On older IDE versions, "Pretty-Format File" defaults to Ctrl+D.
+        Delfor formats the whole file, even if text is selected.
         compile and run the Settings_dlg if you want to use a other settings confifuration.
 
 DeInstall:

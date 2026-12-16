@@ -27,6 +27,15 @@ Uses LazIDEIntf, menuintf, idecommands, srceditorintf, synedit, delforinterf, di
   , Fileutil, LazFileUtils, lazutf8
   ;
 
+{$IF Declared(TSourceEditorFormatter)}
+Type
+  TDelforSourceFormatter = Class(TSourceEditorFormatter)
+  Public
+    Function HandlesEditor(aSrcEdit: TSourceEditorInterface): Boolean; Override;
+    Procedure FormatSource(aSrcEdit: TSourceEditorInterface; aSelectionOnly: Boolean); Override;
+  End;
+{$ENDIF}
+
 Const
   SCmdPFFile = 'PrettyFormatFile';
   SCatFormatting = 'Formatting';
@@ -34,23 +43,25 @@ Const
 Resourcestring
   SDescrPFFile = 'Pretty-Format File';
   SDescrFormatting = 'Formatting commands';
-
-Var
-  CmdFormatFile: TIDECommand;
+  SFormatError = 'Delfor could not format the source file.';
 
 Procedure Register;
 Var
   Key: TIDEShortCut;
-  (*
-  In der Hoffnung das ich es noch hinbekomme, soll heisen das es hier irgendwann evtl. den "Option" dialog geben soll
-  *)
+  CmdFormatFile: TIDECommand;
   Cat: TIDECommandCategory;
 Begin
   Cat := IDECommandList.CreateCategory(Nil,
     SCatFormatting,
     SDescrFormatting,
     IDECmdScopeSrcEditOnly);
+  {$IF Declared(TSourceEditorFormatter)}
+  Key := IDEShortCut(VK_UNKNOWN, []);
+  SourceEditorManagerIntf.RegisterFormatter(
+    TDelforSourceFormatter.Create(SourceEditorManagerIntf));
+  {$ELSE}
   Key := IDEShortCut(VK_D, [SSctrl], VK_UNKNOWN, []);
+  {$ENDIF}
   CmdFormatFile := RegisterIDECommand(Cat,
     SCmdPFFile,
     SDescrPFFile,
@@ -88,23 +99,20 @@ Begin
   End;
 End;
 
-Procedure PrettyPrintFile(Sender: TObject);
+Procedure FormatFile(E: TSourceEditorInterface);
 Var
-  E: TSourceEditorInterface;
-  st: TStringStream;
   cursors: Array Of Record // Da Fenster auch Geklont werden können, speichern wir alle Cursorpos und Topline
     Cursorpos: TPoint;
     TopLine: Integer;
   End;
   i: Integer;
-  SettingsP: PSettings;
-  Text: PChar;
+  Settings: TSettings;
+  Text: String;
 Begin
-  (* what the hack ?*)
-  If Sender = Nil Then exit;
-  If (SourceEditorManagerIntf = Nil) Then Exit;
-  E := SourceEditorManagerIntf.ActiveEditor;
-  If (E = Nil) Then Exit;
+  If (E = Nil) Or E.ReadOnly Then Exit;
+  Text := E.Lines.Text;
+  If Text = '' Then Exit;
+  UniqueString(Text); // Delfor temporarily writes into its input buffer.
   // Speichern des Aktuellen Cursors
   i := SourceEditorManagerIntf.SourceEditorCount;
   setlength(cursors, i);
@@ -112,27 +120,16 @@ Begin
     cursors[i].Cursorpos := SourceEditorManagerIntf.SourceEditors[i].CursorTextXY;
     cursors[i].TopLine := SourceEditorManagerIntf.SourceEditors[i].TopLine;
   End;
-  // Init Codeformater
+  Settings := DefaultSettings;
+  LoadSettins(@Settings);
   Formatter_Create;
-  New(SettingsP);
-  LoadSettins(SettingsP);
   Try
-    Formatter_Clear;
-    //Laden des Textes
-    Text := @e.Lines.Text[1];
-    Formatter_SetTextStr(Text);
-    // Formatieren des Textes
-    Formatter_Parse(SettingsP, sizeof(Tsettings));
-    // Zurückschreiben des Textes
-    Text := Formatter_GetTextStr;
-    (*
-    Das Mus so "Bescheuert" gemacht werden, damit die IDE mit bekommt das sich
-    der source geändert hat.
-    *)
-    st := TStringStream.Create(text);
-    st.Position := 0;
-    E.ReplaceLines(0, E.LineCount, St.DataString, true);
-    st.free;
+    Formatter_SetTextStr(PChar(Text));
+    If Not Formatter_Parse(@Settings, SizeOf(Settings)) Then Begin
+      MessageDlg(SFormatError, mtError, [mbOK], 0);
+      Exit;
+    End;
+    E.ReplaceLines(0, E.LineCount, String(Formatter_GetTextStr), True);
   Finally
     Formatter_Destroy;
   End;
@@ -141,10 +138,31 @@ Begin
     SourceEditorManagerIntf.SourceEditors[i].CursorTextXY := cursors[i].Cursorpos;
     SourceEditorManagerIntf.SourceEditors[i].TopLine := cursors[i].TopLine;
   End;
-  // Freigeben der benötigten Variablen
-  setlength(cursors, 0);
-  Dispose(SettingsP);
 End;
+
+Procedure PrettyPrintFile(Sender: TObject);
+Begin
+  If SourceEditorManagerIntf <> Nil Then
+    FormatFile(SourceEditorManagerIntf.ActiveEditor);
+End;
+
+{$IF Declared(TSourceEditorFormatter)}
+Function TDelforSourceFormatter.HandlesEditor(aSrcEdit: TSourceEditorInterface): Boolean;
+Var
+  Ext: String;
+Begin
+  Ext := LowerCase(ExtractFileExt(aSrcEdit.FileName));
+  Result := (Ext = '.pas') Or (Ext = '.pp') Or (Ext = '.p')
+    Or (Ext = '.lpr') Or (Ext = '.inc') Or (Ext = '.dpr');
+End;
+
+Procedure TDelforSourceFormatter.FormatSource(aSrcEdit: TSourceEditorInterface;
+  aSelectionOnly: Boolean);
+Begin
+  // Delfor needs the surrounding Pascal syntax and always formats the whole file.
+  FormatFile(aSrcEdit);
+End;
+{$ENDIF}
 
 Function DefaultSettings: TSettings;
 Begin

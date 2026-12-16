@@ -97,8 +97,8 @@ Type
     fRooms: Array Of troom;
     fMCPServer: TMCPServer;
 
-    Function Onset_device_state(Sender: TObject; Const aArguments: TJSONObj): TTollCallbackResult;
-    Function OnGet_home_devices(Sender: TObject; Const aArguments: TJSONObj): TTollCallbackResult;
+    Function Onset_device_state(Sender: TObject; Const aArguments: TJSONObj): TMCPTollCallbackResult;
+    Function OnGet_home_devices(Sender: TObject; Const aArguments: TJSONObj): TMCPTollCallbackResult;
 
     Function SetDeviceState(aDevice, aState: String): Boolean;
   public
@@ -191,6 +191,7 @@ Procedure TForm1.FormCreate(Sender: TObject);
 
 Var
   Info: TServerInfo;
+  Prompt: TMCPPrompt;
 Begin
   caption := 'MCP Home Assist demo server by Corpsman, www.Corpsman.de';
   label2.caption := '0';
@@ -231,6 +232,25 @@ Begin
     ),
     @Onset_device_state
     );
+
+  Prompt.Name := 'analyze_home';
+  Prompt.Title := 'Smart Home analysieren';
+  Prompt.Description := 'Analysiert den Zustand des Smart Homes';
+  Prompt.Arguments := Nil;
+  Prompt.Messages := TJSONArray(StringToJSONObject(
+    '[' +
+    '  {' +
+    '    "role": "user",' +
+    '    "content": {' +
+    '      "type": "text",' +
+    '      "text": "Analysiere den aktuellen Zustand meines Smart Homes. Verwende die verfügbaren Tools, um die Geräte abzufragen, und weise mich auf ungewöhnliche Zustände hin."' +
+    '    }' +
+    '  }' +
+    ']'
+    ));
+
+  fMCPServer.RegisterPrompt(Prompt);
+
   fMCPServer.Listen(8000, info);
   fRooms := Nil;
   // EG
@@ -321,7 +341,7 @@ End;
   *)
 
 Function TForm1.Onset_device_state(Sender: TObject; Const aArguments: TJSONObj
-  ): TTollCallbackResult;
+  ): TMCPTollCallbackResult;
 Var
   device_id, state: TJSONValue;
   jn: TJSONNode;
@@ -384,7 +404,7 @@ End;
 *)
 
 Function TForm1.OnGet_home_devices(Sender: TObject; Const aArguments: TJSONObj
-  ): TTollCallbackResult;
+  ): TMCPTollCallbackResult;
 Var
   jn: TJSONNode;
   erg: String;
