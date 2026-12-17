@@ -36,15 +36,15 @@ Type
     FExportExpires: QWord;
     Function RegisterEditorTool(Const Name, Description, SchemaJSON: String; Callback: TMCPToolCallback): Boolean;
     Function AnimationState: TJSONNode;
-    Function GetAnimation(Sender: TObject; Const Arguments: TJSONObj): TMCPTollCallbackResult;
-    Function NewAnimation(Sender: TObject; Const Arguments: TJSONObj): TMCPTollCallbackResult;
-    Function ImportSpriteSheet(Sender: TObject; Const Arguments: TJSONObj): TMCPTollCallbackResult;
-    Function ConfigureRange(Sender: TObject; Const Arguments: TJSONObj): TMCPTollCallbackResult;
-    Function AppendDerivedRange(Sender: TObject; Const Arguments: TJSONObj): TMCPTollCallbackResult;
-    Function BuildPreview(Sender: TObject; Const Arguments: TJSONObj): TMCPTollCallbackResult;
-    Function SetAngleOffset(Sender: TObject; Const Arguments: TJSONObj): TMCPTollCallbackResult;
-    Function ExportAnimation(Sender: TObject; Const Arguments: TJSONObj): TMCPTollCallbackResult;
-    Function ReadAnimationExport(Sender: TObject; Const Arguments: TJSONObj): TMCPTollCallbackResult;
+    Function GetAnimation(Sender: TObject; Const Arguments: TJSONObj): TMCPToolCallbackResult;
+    Function NewAnimation(Sender: TObject; Const Arguments: TJSONObj): TMCPToolCallbackResult;
+    Function ImportSpriteSheet(Sender: TObject; Const Arguments: TJSONObj): TMCPToolCallbackResult;
+    Function ConfigureRange(Sender: TObject; Const Arguments: TJSONObj): TMCPToolCallbackResult;
+    Function AppendDerivedRange(Sender: TObject; Const Arguments: TJSONObj): TMCPToolCallbackResult;
+    Function BuildPreview(Sender: TObject; Const Arguments: TJSONObj): TMCPToolCallbackResult;
+    Function SetAngleOffset(Sender: TObject; Const Arguments: TJSONObj): TMCPToolCallbackResult;
+    Function ExportAnimation(Sender: TObject; Const Arguments: TJSONObj): TMCPToolCallbackResult;
+    Function ReadAnimationExport(Sender: TObject; Const Arguments: TJSONObj): TMCPToolCallbackResult;
   public
     Constructor Create(Const aTCPConnection: TLTcp; aGetAnimation: TGetEditorAnimation;
       aChanged: TEditorChanged; aResetAnimation: TResetEditorAnimation; aImportPNG: TImportEditorPNG;
@@ -75,7 +75,7 @@ Begin
     (Value >= Minimum) And (Field.ToString('', True) = '"' + Name + '":' + IntToStr(Value));
 End;
 
-Function ToolResult(State: TJSONNode; Const Error: String): TMCPTollCallbackResult;
+Function ToolResult(State: TJSONNode; Const Error: String): TMCPToolCallbackResult;
 Var
   Content: TJSONNode;
   Text: String;
@@ -239,7 +239,7 @@ Begin
 End;
 
 Function TAnimationEditorMCPServer.GetAnimation(Sender: TObject;
-  Const Arguments: TJSONObj): TMCPTollCallbackResult;
+  Const Arguments: TJSONObj): TMCPToolCallbackResult;
 Begin
   If Not (Arguments Is TJSONNode) Or (TJSONNode(Arguments).ObjCount <> 0) Then
     Exit(ToolResult(Nil, 'get_animation expects an empty arguments object.'));
@@ -247,7 +247,7 @@ Begin
 End;
 
 Function TAnimationEditorMCPServer.NewAnimation(Sender: TObject;
-  Const Arguments: TJSONObj): TMCPTollCallbackResult;
+  Const Arguments: TJSONObj): TMCPToolCallbackResult;
 Var
   Value: TJSONObj;
   DiscardChanges: Boolean;
@@ -268,7 +268,7 @@ Begin
 End;
 
 Function TAnimationEditorMCPServer.ImportSpriteSheet(Sender: TObject;
-  Const Arguments: TJSONObj): TMCPTollCallbackResult;
+  Const Arguments: TJSONObj): TMCPToolCallbackResult;
 Const
   MaxPNGBytes = 4 * 1024 * 1024;
   PNGHeader = #137'PNG'#13#10#26#10#0#0#0#13'IHDR';
@@ -317,7 +317,7 @@ Begin
 End;
 
 Function TAnimationEditorMCPServer.ConfigureRange(Sender: TObject;
-  Const Arguments: TJSONObj): TMCPTollCallbackResult;
+  Const Arguments: TJSONObj): TMCPToolCallbackResult;
 Var
   Index, FrameOffset, FrameCount, FramesPerRow, FramesPerCol: Integer;
   Error: String;
@@ -340,7 +340,7 @@ Begin
 End;
 
 Function TAnimationEditorMCPServer.AppendDerivedRange(Sender: TObject;
-  Const Arguments: TJSONObj): TMCPTollCallbackResult;
+  Const Arguments: TJSONObj): TMCPToolCallbackResult;
 Var
   FrameOffset: Integer;
   Error: String;
@@ -353,7 +353,7 @@ Begin
 End;
 
 Function TAnimationEditorMCPServer.BuildPreview(Sender: TObject;
-  Const Arguments: TJSONObj): TMCPTollCallbackResult;
+  Const Arguments: TJSONObj): TMCPToolCallbackResult;
 Var
   Index: Integer;
   Error: String;
@@ -366,7 +366,7 @@ Begin
 End;
 
 Function TAnimationEditorMCPServer.SetAngleOffset(Sender: TObject;
-  Const Arguments: TJSONObj): TMCPTollCallbackResult;
+  Const Arguments: TJSONObj): TMCPToolCallbackResult;
 Var
   Field: TJSONObj;
   Degrees: Double;
@@ -388,7 +388,7 @@ Begin
 End;
 
 Function TAnimationEditorMCPServer.ExportAnimation(Sender: TObject;
-  Const Arguments: TJSONObj): TMCPTollCallbackResult;
+  Const Arguments: TJSONObj): TMCPToolCallbackResult;
 Var
   Animation: TOpenGL_Animation;
   Snapshot: TMemoryStream;
@@ -422,7 +422,7 @@ Begin
 End;
 
 Function TAnimationEditorMCPServer.ReadAnimationExport(Sender: TObject;
-  Const Arguments: TJSONObj): TMCPTollCallbackResult;
+  Const Arguments: TJSONObj): TMCPToolCallbackResult;
 Var
   ID, Offset, Count: Integer;
   Bytes: RawByteString;

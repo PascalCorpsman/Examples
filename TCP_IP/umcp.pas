@@ -77,13 +77,13 @@ Const
 
 Type
 
-  TMCPTollCallbackResult = Record
+  TMCPToolCallbackResult = Record
     Content: TJSONArray; // Wenn NIL -> Fehler, das Tool konnte nicht ausgeführt werden
     structuredContent: TJSONObj; // Darf NIL sein, ist quasi redundant zu Content und leichter Lesbar für viele LLM's
     Successfully: Boolean; // Wenn false, dann markiert der MCP Server die Antwort als "Fehlermeldung"
   End;
 
-  TMCPToolCallback = Function(Sender: TObject; Const aArguments: TJSONObj): TMCPTollCallbackResult Of Object;
+  TMCPToolCallback = Function(Sender: TObject; Const aArguments: TJSONObj): TMCPToolCallbackResult Of Object;
 
   TMCPTool = Record
     Name: String;
@@ -460,7 +460,7 @@ Function TMCPServer.HandleToolCall(Const aContent: TJSONObj): TPostResult;
 *)
 Var
   id: TJSONValue;
-  res: TMCPTollCallbackResult;
+  res: TMCPToolCallbackResult;
   name, arguments: TJSONObj;
   sname: String;
   i: Integer;

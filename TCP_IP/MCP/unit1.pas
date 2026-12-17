@@ -97,8 +97,8 @@ Type
     fRooms: Array Of troom;
     fMCPServer: TMCPServer;
 
-    Function Onset_device_state(Sender: TObject; Const aArguments: TJSONObj): TMCPTollCallbackResult;
-    Function OnGet_home_devices(Sender: TObject; Const aArguments: TJSONObj): TMCPTollCallbackResult;
+    Function Onset_device_state(Sender: TObject; Const aArguments: TJSONObj): TMCPToolCallbackResult;
+    Function OnGet_home_devices(Sender: TObject; Const aArguments: TJSONObj): TMCPToolCallbackResult;
 
     Function SetDeviceState(aDevice, aState: String): Boolean;
   public
@@ -341,7 +341,7 @@ End;
   *)
 
 Function TForm1.Onset_device_state(Sender: TObject; Const aArguments: TJSONObj
-  ): TMCPTollCallbackResult;
+  ): TMCPToolCallbackResult;
 Var
   device_id, state: TJSONValue;
   jn: TJSONNode;
@@ -404,7 +404,7 @@ End;
 *)
 
 Function TForm1.OnGet_home_devices(Sender: TObject; Const aArguments: TJSONObj
-  ): TMCPTollCallbackResult;
+  ): TMCPToolCallbackResult;
 Var
   jn: TJSONNode;
   erg: String;
