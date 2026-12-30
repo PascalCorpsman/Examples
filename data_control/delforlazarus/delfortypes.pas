@@ -38,7 +38,7 @@ Type
   TProgressEvent = Procedure(Sender: TObject;
     Progress: Integer) Of Object;
 Const
-  Maxline = 1024; // the maximum line length of the editor
+  Maxline = 16384; // size of the line buffers, a sourcecode line can have a quarter of it
 {$IFDEF WINDOWS}
   CRLF = #13#10#0;
   CRLF_LEN = 2;
