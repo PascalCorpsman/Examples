@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uupdate.pas                                                     20.12.2018 *)
 (*                                                                            *)
-(* Version     : 0.06                                                         *)
+(* Version     : 0.07                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -28,6 +28,10 @@
 (*               0.04 - Fix AV beim beenden nach DoUpdate_Part1               *)
 (*               0.05 - Unter Windows warten, bis der Prozess beendet ist     *)
 (*               0.06 - Finished dialog und frage nach Restart                *)
+(*               0.07 - Fix: Updater could hang forever, error pages were     *)
+(*                      used as download                                      *)
+(*                      Fix: Follow_Links lost the port and used wrong        *)
+(*                      headers                                               *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uupdate;
@@ -288,7 +292,9 @@ Procedure Follow_Links(Connection: THTTPSend; BaseURL: String);
     Path := '';
     Para := '';
     ParseURL(u, Prot, User, Pass, Host, Port, Path, Para);
-    result := Prot + '://' + host + '/';
+    result := Prot + '://' + host;
+    If (Port <> '80') And (Port <> '443') Then result := result + ':' + Port;
+    result := result + '/';
   End;
 Var
   t: String;
@@ -301,11 +307,12 @@ Begin
     dec(timeout);
     t := '';
     For i := 0 To Connection.Headers.Count - 1 Do Begin
-      If pos('location', lowercase(Connection.Headers[i])) <> 0 Then Begin
+      If pos('location:', lowercase(Connection.Headers[i])) = 1 Then Begin // Nicht Content-Location, Access-Control-Expose-Headers ..
         t := Connection.Headers[i];
         t := copy(t, pos(':', t) + 1, length(t));
         t := trim(t);
-        If pos('http', lowercase(t)) = 0 Then Begin
+        If t = '' Then break;
+        If pos('http', lowercase(t)) <> 1 Then Begin // Relative Links können in den Parametern auch ein http.. haben
           If t[1] = '/' Then delete(t, 1, 1);
           t := BaseURL + t;
         End;
@@ -447,7 +454,7 @@ Begin
     exit;
   End;
   Follow_Links(http, url);
-  If http.Document.Size <> 0 Then Begin
+  If (http.ResultCode = 200) And (http.Document.Size <> 0) Then Begin // Bei z.B. 404 ist Document nur die Fehlerseite
     setlength(result, http.Document.Size);
     http.Document.Seek(0, soFromBeginning);
     http.Document.Read(result[1], http.Document.Size);
@@ -470,7 +477,8 @@ Begin
     exit;
   End;
   Follow_Links(http, url);
-  If http.Document.Size <> 0 Then Begin
+  If (http.ResultCode = 200) And (http.Document.Size <> 0) Then Begin // Bei z.B. 404 ist Document nur die Fehlerseite
+    f := Nil;
     Try
       f := TFileStream.Create(Filename, fmOpenWrite Or fmCreate);
       f.CopyFrom(http.Document, http.Document.Size);
