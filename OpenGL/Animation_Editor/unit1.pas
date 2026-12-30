@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* Animation Editor                                                ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.11                                                         *)
+(* Version     : 0.12                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -41,6 +41,10 @@
 (*               0.09 - FIX: Preview image was not correct                    *)
 (*               0.10 - ADD: swap to shader mode                              *)
 (*               0.11 - ADD: enable MCP support                               *)
+(*               0.12 - FIX: select frame by mouse if the subrectangle does   *)
+(*                           not start at 0,0                                 *)
+(*                      FIX: refresh preview after remove unused subimages    *)
+(*                      FIX: ask for saving if only the angle offset changed  *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -444,7 +448,7 @@ Var
   StartMCP: Boolean;
   PortText, aVersion, MCPError: String;
 Begin
-  aVersion := '0.11';
+  aVersion := '0.12';
   defcaption := 'Animation Editor ver. ' + aVersion + ' by Corpsman';
   caption := defcaption;
   Application.Title := Caption;
@@ -531,7 +535,7 @@ Var
 Begin
   For i := 0 To high(FileNames) Do Begin
     If lowercase(ExtractFileExt(FileNames[i])) = '.ani' Then Begin
-      If Ani.Changed Then Begin
+      If AnimationChanged Then Begin
         If ID_YES = Application.MessageBox('Animation was changed, but not saved, do you want to save now ?', 'Warning', MB_YESNO Or MB_ICONQUESTION) Then Begin
           MenuItem3Click(Nil);
         End;
@@ -566,7 +570,7 @@ Begin
     // Waagrecht gestretched
     scale := Image1.Width / w;
     scaleinv := w / Image1.Width;
-    xs := round(ConvertDimension(0, Image1.Width, x, s.Rect.Left, s.Rect.Right));
+    xs := round(ConvertDimension(0, Image1.Width, x, 0, w));
     ys := round((y - (image1.Height - round(h * scale)) Div 2) * scaleinv);
   End
   Else Begin
@@ -574,7 +578,7 @@ Begin
     scale := Image1.Height / h;
     scaleinv := h / Image1.Height;
     xs := round((x - (image1.Width - round(w * scale)) Div 2) * scaleinv);
-    ys := round(ConvertDimension(0, Image1.Height, y, s.Rect.Top, s.Rect.Bottom));
+    ys := round(ConvertDimension(0, Image1.Height, y, 0, h));
   End;
   // Umrechnen der X,Y-Koordinaten in den passenden Image Index
   w := (s.Rect.Right - s.Rect.Left) Div strtoint(edit11.text);
@@ -1078,10 +1082,19 @@ Begin
 End;
 
 Procedure TForm1.Button9Click(Sender: TObject);
+Var
+  i: Integer;
+  Error: String;
 Begin
   // Remove unused subimages
   If ID_YES = application.MessageBox('Removing unused subimages will delete content of all images, this can not be undone. Do this only at the very end of the creating process and have a bakup of the images in case you want to extend your animation at a later point. Are you shure you want to continue ?', 'Warning', MB_YESNO Or MB_ICONEXCLAMATION) Then Begin
     If Ani.RemoveUnusedSubImagex() Then Begin
+      // Die Vorschau zeigt sonst noch die alten Bilder (die Abgeleiteten werden dabei mit aktualisiert)
+      For i := 0 To Ani.SpriteCount - 1 Do Begin
+        If (Not Ani.Sprite[i].Derived) And (Ani.Sprite[i].SpriteIndex <> SpriteIndexInvalid) Then Begin
+          If Not BuildPreview(i, Error) Then ShowMessage('Error could not create OpenGL preview:' + LineEnding + Error);
+        End;
+      End;
       AniToLCL();
       ListBox1.ItemIndex := 0;
       ListBox1Click(Nil);
@@ -1312,7 +1325,7 @@ End;
 Procedure TForm1.MenuItem5Click(Sender: TObject);
 Begin
   // Load
-  If Ani.Changed Then Begin
+  If AnimationChanged Then Begin
     If ID_YES = Application.MessageBox('Animation was changed, but not saved, do you want to save now ?', 'Warning', MB_YESNO Or MB_ICONQUESTION) Then Begin
       MenuItem3Click(Nil);
     End;
