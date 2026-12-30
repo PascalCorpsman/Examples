@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uxwiimote.pas                                                   2021.10.18 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -41,6 +41,16 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: CreateXWiiMote returned Nil, if called directly  *)
+(*                      after TXWiiMonitor.Create                             *)
+(*                      FIX: access violations when freeing a TXWiiMote (or   *)
+(*                      TXWiiMonitor first) while events are received         *)
+(*                      FIX: an exception in an event handler stopped all     *)
+(*                      events, CreateXWiiMote did hang afterwards            *)
+(*                      FIX: memleaks in GetDeviceList, get_devtype and       *)
+(*                      get_extension                                         *)
+(*                      FIX: compile error on Windows (still without function *)
+(*                      there)                                                *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uxwiimote;
@@ -50,7 +60,7 @@ Unit uxwiimote;
 Interface
 
 Uses
-  Classes, SysUtils, ulibxwiimote, ufifo
+  Classes, SysUtils, ctypes, ulibxwiimote, ufifo, syncobjs
 {$IFDEF Linux}
   , BaseUnix
 {$ENDIF}
@@ -98,6 +108,8 @@ Type
     fDevicePath: String;
 
     Procedure Poll();
+    Procedure Lock(); // Verhindert, dass der Thread gerade auf die WiiMote zugreift
+    Procedure Unlock();
 
   public
     OnKeyEvent: TWiiMoteKeyEvent;
@@ -136,9 +148,11 @@ Type
   TXWiiMonitor = Class(TThread)
   private
     fWiiCallBackFifo: TWiiCallBackFifo;
+    fcs: TCriticalSection; // Schützt fxwiiMotes und die Zugriffe des Threads auf die einzelnen WiiMotes
     fxwiiMotes: Array Of TXWiiMote;
 
     FException: Exception;
+    fEventException: TObject; // Exception aus einem der Event Handler
 
     fCreateXWiiMote_Flag: Boolean;
     fCreateXWiiMote_DevicePath: String;
@@ -156,6 +170,7 @@ Type
     Procedure DoHandleException; // Exception Handling within Thread
 
     Procedure ProceedWiiCallBackFifo();
+    Procedure RaiseEventException;
   protected
     Procedure Execute; override;
   public
@@ -211,43 +226,90 @@ Begin
 
 End;
 
+{$IFDEF Linux}
+Procedure c_free(p: Pointer); cdecl; external 'c' name 'free';
+{$ENDIF}
+
+(*
+ * Alle Strings die libxwiimote zurück gibt, müssen vom Aufrufer wieder frei gegeben werden
+ *)
+
+Function TakeString(p: PChar): String;
+Begin
+  result := String(p);
+{$IFDEF Linux}
+  c_free(p);
+{$ENDIF}
+End;
+
 { TXWiiMonitor }
 
 Procedure TXWiiMonitor.Setup();
 Begin
   fCreateXWiiMote_Flag := false;
+  fCreateXWiiMote_WiiMote := Nil;
   fxwiiMotes := Nil;
   fWiiCallBackFifo := TWiiCallBackFifo.create;
+  fcs := TCriticalSection.Create;
+  fEventException := Nil;
 End;
 
 Procedure TXWiiMonitor.Teardown();
+Var
+  i: Integer;
 Begin
+  // Die WiiMotes dürfen auch nach dem Monitor frei gegeben werden
+  For i := 0 To high(fxwiiMotes) Do Begin
+    fxwiiMotes[i].fOwner := Nil;
+  End;
+  fxwiiMotes := Nil;
   fWiiCallBackFifo.free;
   fWiiCallBackFifo := Nil;
+  fcs.free;
+  fcs := Nil;
+  fEventException.free;
+  fEventException := Nil;
 End;
 
 Procedure TXWiiMonitor.RegisterWiiMote(XWiiMote: TXWiiMote);
 Var
   i: Integer;
 Begin
-  For i := 0 To high(fxwiiMotes) Do Begin
-    If fxwiiMotes[i] = XWiiMote Then exit;
+  fcs.Acquire;
+  Try
+    For i := 0 To high(fxwiiMotes) Do Begin
+      If fxwiiMotes[i] = XWiiMote Then exit;
+    End;
+    setlength(fxwiiMotes, high(fxwiiMotes) + 2);
+    fxwiiMotes[High(fxwiiMotes)] := XWiiMote;
+  Finally
+    fcs.Release;
   End;
-  setlength(fxwiiMotes, high(fxwiiMotes) + 2);
-  fxwiiMotes[High(fxwiiMotes)] := XWiiMote;
 End;
 
 Procedure TXWiiMonitor.UnRegisterWiiMote(XWiiMote: TXWiiMote);
 Var
   i, j: Integer;
+  Event: TWiiCallBackData;
 Begin
-  For i := 0 To high(fxwiiMotes) Do Begin
-    If fxwiiMotes[i] = XWiiMote Then Begin
-      For j := i To high(fxwiiMotes) - 1 Do Begin
-        fxwiiMotes[j] := fxwiiMotes[j + 1];
+  fcs.Acquire;
+  Try
+    For i := 0 To high(fxwiiMotes) Do Begin
+      If fxwiiMotes[i] = XWiiMote Then Begin
+        For j := i To high(fxwiiMotes) - 1 Do Begin
+          fxwiiMotes[j] := fxwiiMotes[j + 1];
+        End;
+        setlength(fxwiiMotes, high(fxwiiMotes));
+        break;
       End;
-      setlength(fxwiiMotes, high(fxwiiMotes));
     End;
+    // Bereits empfangene Events der WiiMote dürfen nicht mehr ausgelöst werden
+    For i := 1 To fWiiCallBackFifo.Count Do Begin
+      Event := fWiiCallBackFifo.Pop;
+      If Event.Sender <> XWiiMote Then fWiiCallBackFifo.Push(Event);
+    End;
+  Finally
+    fcs.Release;
   End;
 End;
 
@@ -281,25 +343,42 @@ Var
 Begin
   While fWiiCallBackFifo.Count <> 0 Do Begin
     Event := fWiiCallBackFifo.Pop;
-    Case Event.CallbackType Of
-      XWII_EVENT_KEY: Begin
-          If assigned(event.sender.OnKeyEvent) Then Begin
-            event.sender.OnKeyEvent(event.sender, event.KeyCode, event.StateCode);
+    Try
+      Case Event.CallbackType Of
+        XWII_EVENT_KEY: Begin
+            If assigned(event.sender.OnKeyEvent) Then Begin
+              event.sender.OnKeyEvent(event.sender, event.KeyCode, event.StateCode);
+            End;
           End;
-        End;
-      XWII_EVENT_ACCEL: Begin
-          If assigned(Event.Sender.OnAccelEvent) Then Begin
-            Event.Sender.OnAccelEvent(Event.Sender, Event.x, Event.y, Event.z);
+        XWII_EVENT_ACCEL: Begin
+            If assigned(Event.Sender.OnAccelEvent) Then Begin
+              Event.Sender.OnAccelEvent(Event.Sender, Event.x, Event.y, Event.z);
+            End;
           End;
-        End;
-      XWII_EVENT_IR: Begin
-          If assigned(Event.Sender.OnIREvent) Then Begin
-            event.Sender.OnIREvent(Event.Sender, Event.Valid, event.pt1, event.pt2, event.pt3, event.pt4);
+        XWII_EVENT_IR: Begin
+            If assigned(Event.Sender.OnIREvent) Then Begin
+              event.Sender.OnIREvent(Event.Sender, Event.Valid, event.pt1, event.pt2, event.pt3, event.pt4);
+            End;
           End;
-        End;
-      // Todo: Implementieren der Restlichen Events..
+        // Todo: Implementieren der Restlichen Events..
+      End;
+    Except
+      // Synchronize würde die Exception an den Thread weiter geben und ihn damit beenden -> direkt danach im Hauptthread auslösen
+      If Not assigned(fEventException) Then Begin
+        fEventException := TObject(AcquireExceptionObject);
+        ForceQueue(@RaiseEventException);
+      End;
     End;
   End;
+End;
+
+Procedure TXWiiMonitor.RaiseEventException;
+Var
+  e: TObject;
+Begin
+  e := fEventException;
+  fEventException := Nil;
+  If assigned(e) Then Raise e;
 End;
 
 Procedure TXWiiMonitor.Execute;
@@ -307,7 +386,6 @@ Var
   i: Integer;
 Begin
   Try
-    Setup();
     While Not Terminated Do Begin
       (*
        * Abarbeiten der ganzen Asynchronen Requets durch die Hauptanwendung
@@ -319,15 +397,19 @@ Begin
         fCreateXWiiMote_Flag := false;
       End;
       // Alle WiiMotes auf Events Abklappern
-      For i := 0 To high(fxwiiMotes) Do Begin
-        fxwiiMotes[i].Poll();
+      fcs.Acquire;
+      Try
+        For i := 0 To high(fxwiiMotes) Do Begin
+          fxwiiMotes[i].Poll();
+        End;
+      Finally
+        fcs.Release;
       End;
       If fWiiCallBackFifo.Count <> 0 Then Begin
         Synchronize(@ProceedWiiCallBackFifo);
       End;
       sleep(1);
     End;
-    Teardown();
   Except
     HandleException;
   End;
@@ -337,6 +419,7 @@ Constructor TXWiiMonitor.Create();
 Begin
   Inherited Create(true);
   FreeOnTerminate := false;
+  Setup(); // Noch vor dem Start des Threads, sonst geht ein direkt folgendes CreateXWiiMote verloren
   Start;
 End;
 
@@ -346,6 +429,7 @@ Begin
   While Not Finished Do Begin
     CheckSynchronize(1);
   End;
+  Teardown();
   Inherited Destroy();
 End;
 
@@ -354,15 +438,15 @@ Var
   p: PChar;
   wii_Monitor: xwii_monitor;
 Begin
-  result := TStringList.Create;
   wii_Monitor := xwii_monitor_new(false, false);
   If Not assigned(wii_Monitor) Then Begin
     Raise Exception.Create('Error, could not create monitor instance.');
   End;
+  result := TStringList.Create;
   Repeat
     p := xwii_monitor_poll(wii_Monitor);
     If assigned(p) Then Begin
-      result.add(p);
+      result.add(TakeString(p));
     End;
   Until Not assigned(p);
   xwii_monitor_unref(wii_Monitor);
@@ -372,9 +456,10 @@ End;
 Function TXWiiMonitor.CreateXWiiMote(DevicePath: String): TXWiiMote;
 Begin
   result := Nil;
+  fCreateXWiiMote_WiiMote := Nil;
   fCreateXWiiMote_DevicePath := DevicePath;
   fCreateXWiiMote_Flag := true;
-  While fCreateXWiiMote_Flag Do Begin
+  While fCreateXWiiMote_Flag And (Not Finished) Do Begin
     CheckSynchronize(1);
   End;
   result := fCreateXWiiMote_WiiMote;
@@ -420,23 +505,38 @@ Begin
   fwii_FileDesciptor := 0;
 End;
 
+Procedure TXWiiMote.Lock();
+Begin
+  If assigned(fOwner) Then fOwner.fcs.Acquire;
+End;
+
+Procedure TXWiiMote.Unlock();
+Begin
+  If assigned(fOwner) Then fOwner.fcs.Release;
+End;
+
 Procedure TXWiiMote.Poll();
 Var
   buffer: Array[0..255] Of Byte; // Der Puffer muss mindestens 20 + 128 = 148 Bytes groß sein !!
-  i: cint;
+  res: cint;
+  i: Integer;
   Event: TWiiCallBackData;
+{$IFDEF Linux}
   Info: stat;
+{$ENDIF}
   x, y, z: Int32;
 Begin
   If Not fIsOpened Then exit;
+{$IFDEF Linux}
   info.st_atime := 0; // -- Compiler beruhigen
   If FpFStat(fwii_FileDesciptor, info) <> 0 Then Begin // Ob das Sinn macht und überhaupt funktioniert ist Fragwürdig, es schadet aber zum Glück auch nicht ;)
     exit; // -- Ist die Datei generell Lesbar
   End;
+{$ENDIF}
   Repeat
     buffer[0] := 0; // -- Kill Compiler Warning
-    i := xwii_iface_dispatch(fwii_iface, buffer, sizeof(buffer));
-    If i = 0 Then Begin
+    res := xwii_iface_dispatch(fwii_iface, buffer, sizeof(buffer));
+    If res = 0 Then Begin
       // Bytes 0 .. 15 stellen irgend einen Komischen Zeitstempel dar.
       Event.Sender := self;
       Event.CallbackType := buffer[16]; // Eigentlich Bytes 16 - 19
@@ -512,7 +612,7 @@ Begin
       End;
       fOwner.fWiiCallBackFifo.Push(Event);
     End;
-  Until i <> 0;
+  Until res <> 0;
 End;
 
 Function TXWiiMote.Available(): UInt32;
@@ -538,7 +638,12 @@ Begin
     exit;
   End;
   ri := oi Or ifaces;
-  If xwii_iface_open(fwii_iface, ri) <> XWII_RETURN_OK Then exit;
+  Lock;
+  Try
+    If xwii_iface_open(fwii_iface, ri) <> XWII_RETURN_OK Then exit;
+  Finally
+    Unlock;
+  End;
   i := Opened_interfaces();
   // Das Writeable Bit wird nicht über Opened Interfaces zurück gegeben deswegen muss es an dieser Stelle wieder raus..
   ri := ri And (Not XWII_IFACE_WRITABLE);
@@ -548,7 +653,12 @@ End;
 
 Procedure TXWiiMote.Close_Interfaces(ifaces: Uint32);
 Begin
-  xwii_iface_close(fwii_iface, ifaces);
+  Lock;
+  Try
+    xwii_iface_close(fwii_iface, ifaces);
+  Finally
+    Unlock;
+  End;
 End;
 
 Function TXWiiMote.Rumble(aValue: Boolean): Boolean;
@@ -588,7 +698,7 @@ Begin
   result := 'Can not extract devtype';
   p := Nil;
   If xwii_iface_get_devtype(fwii_iface, p) = 0 Then Begin
-    result := String(p);
+    result := TakeString(p);
   End;
 End;
 
@@ -599,7 +709,7 @@ Begin
   result := 'Can not extract extension';
   p := Nil;
   If xwii_iface_get_extension(fwii_iface, p) = 0 Then Begin
-    result := String(p);
+    result := TakeString(p);
   End;
 End;
 
