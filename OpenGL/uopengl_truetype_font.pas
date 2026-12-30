@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uopengl_truetype_font.pas                                       ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.05                                                         *)
+(* Version     : 0.06                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -29,6 +29,10 @@
 (*               0.03 - SaveToStream / LoadFromStream                         *)
 (*               0.04 - Umstellen auf Abgeleitet von TOpenGL_Font             *)
 (*               0.05 - Render via Shader as default                          *)
+(*               0.06 - FIX: TextWidth of UTF8 texts and unknown letters      *)
+(*                      FIX: unknown letters are a space in shader mode, too  *)
+(*                      FIX: respect Depth in legacy mode                     *)
+(*                      FIX: div by 0 in Textout if no font is loaded         *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uopengl_truetype_font;
@@ -394,6 +398,7 @@ Var
   LocRes, CurrentProgram: GLint;
 {$ENDIF}
 Begin
+  If fCharheight = 0 Then exit; // Es ist noch keine Schrift geladen
   glBindTexture(GL_TEXTURE_2D, 0); // Entladen des Texturspeichers, da dieser uns beeinflusst
   B := glIsEnabled(gl_Blend);
   If Not (b{$IFDEF USE_GL} = 1{$ENDIF}) Then
@@ -403,7 +408,7 @@ Begin
   glBlendFunc(GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA);
   glPushMatrix();
   If FFontGo2D Then Go2d();
-  glTranslatef(x, y, 0);
+  glTranslatef(x, y, Depth);
   glGetFloatv(GL_POINT_SIZE, @ps);
   sc := (fsize / fCharheight);
   glPointSize(sc + 0.45 + ps - 1); // Ohne diesen Faktor, sind in diversen Skallierungen keine ganzen Buchstaben zu sehen.
@@ -447,13 +452,14 @@ Begin
       penY := penY + fsize;
     End
     Else If c <> 13 Then Begin
+      If (high(FLetters[c]) = -1) Then c := 32; // Zeichen die nicht Spezifiziert sind werden als " " gemalt.
       If (high(FLetters[c]) <> -1) Then Begin
         // Jeden Pixel als zwei Dreiecke (6 Vertices) rendern
         For i := 0 To high(FLetters[c]) Do Begin
           If fletters[c][i].Alpha <> 0 Then Begin
             vi := nFloats;
             Inc(nFloats, 24); // 6 Vertices * 4 Floats (x,y,z,alpha)
-            SetLength(allVerts, nFloats);
+            If nFloats > length(allVerts) Then SetLength(allVerts, 2 * nFloats + 6000); // Nicht für jeden Pixel neu allokieren
             alpha := FLetters[c][i].Alpha / 255;
 
             // Dreieck 1, Punkt 1
@@ -540,6 +546,7 @@ Function TOpenGL_TrueType_Font.TextWidth(Text: String): single;
     result := 0;
     For i := 1 To length(data) Do Begin
       c := ord(data[i]);
+      If (high(FLetters[c]) = -1) Then c := 32; // Wie in Textout
       result := result + fCharWidths[c] + 2;
     End;
   End;
@@ -549,6 +556,7 @@ Var
 Begin
   result := 0;
   If fCharheight = 0 Then exit;
+  text := ConvertEncoding(text, EncodingUTF8, 'iso88591');
   j := 0;
   While pos(#13, text) <> 0 Do
     delete(text, pos(#13, text), 1);
