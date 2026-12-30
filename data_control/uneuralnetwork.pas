@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uneuralnetwork.pas                                              ??.??.2022 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -24,6 +24,9 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: SaveToFile always returned false, Modified was   *)
+(*                      never reset, LoadFromFile with invalid files,         *)
+(*                      overflow in Sigmoid                                   *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uneuralnetwork;
@@ -64,6 +67,7 @@ Implementation
 
 Function Sigmoid(x: Single): Single;
 Begin
+  If x < -80 Then x := -80; // exp of large values raises a floating point overflow
   result := 1 / (1 + exp(-x));
 End;
 
@@ -185,63 +189,94 @@ Var
 Begin
   result := false;
   fs := TFileStream.Create(Filename, fmCreate Or fmOpenWrite);
-  // Speichern der Dimension
-  fs.Write(finputDim, sizeof(finputDim));
-  fs.Write(fOutputDim, sizeof(fOutputDim));
-  fs.Write(fRecentAverageError, sizeof(fRecentAverageError));
-  // Speichern der Matrizen
-  ui := length(flayers);
-  fs.Write(ui, sizeof(ui));
-  For ui := 0 To high(flayers) Do Begin
-    SaveMNxMToStream(fs, flayers[ui]);
+  Try
+    // Speichern der Dimension
+    fs.WriteBuffer(finputDim, sizeof(finputDim));
+    fs.WriteBuffer(fOutputDim, sizeof(fOutputDim));
+    fs.WriteBuffer(fRecentAverageError, sizeof(fRecentAverageError));
+    // Speichern der Matrizen
+    ui := length(flayers);
+    fs.WriteBuffer(ui, sizeof(ui));
+    For ui := 0 To high(flayers) Do Begin
+      SaveMNxMToStream(fs, flayers[ui]);
+    End;
+    ui := length(fBias);
+    fs.WriteBuffer(ui, sizeof(ui));
+    For ui := 0 To high(fBias) Do Begin
+      SaveMNxMToStream(fs, fBias[ui]);
+    End;
+  Finally
+    fs.free;
   End;
-  ui := length(fBias);
-  fs.Write(ui, sizeof(ui));
-  For ui := 0 To high(fBias) Do Begin
-    SaveMNxMToStream(fs, fBias[ui]);
-  End;
-  fs.free;
+  fModified := false;
+  result := true;
 End;
 
 Function TNeuralNetwork.LoadFromFile(Const Filename: String): Boolean;
 Var
   fs: TFileStream;
-  ui: uint32;
-  fiDim, fODim: integer;
+  cnt: uint32;
+  i, fiDim, fODim, Dim: integer;
+  err: Single;
+  layers, Bias: Array Of TMatrixNxM; // Only take over if everything is valid
 Begin
   result := false;
+  layers := Nil;
+  Bias := Nil;
   fs := TFileStream.Create(Filename, fmOpenRead);
-  // Speichern der Dimension
-  fiDim := 0;
-  fODim := 0;
-  fs.read(fiDim, sizeof(finputDim));
-  fs.read(fODim, sizeof(fOutputDim));
-  If (finputDim <> fiDim) Or (fOutputDim <> fODim) Then Begin
+  Try
+    // Laden der Dimension
+    fiDim := 0;
+    fODim := 0;
+    fs.ReadBuffer(fiDim, sizeof(finputDim));
+    fs.ReadBuffer(fODim, sizeof(fOutputDim));
+    If (finputDim <> fiDim) Or (fOutputDim <> fODim) Then Begin
+      Raise exception.create('Error, the defined net has a different interface, than the net to load.');
+    End;
+    err := 0;
+    fs.ReadBuffer(err, sizeof(err));
+    // Laden der Matrizen
+    cnt := 0;
+    fs.ReadBuffer(cnt, sizeof(cnt));
+    If (cnt = 0) Or (cnt > fs.Size) Then Begin
+      Raise exception.create('Error, invalid layer count, file invalid.');
+    End;
+    setlength(layers, cnt);
+    For i := 0 To high(layers) Do Begin
+      layers[i] := LoadMNxMFromStream(fs);
+    End;
+    cnt := 0;
+    fs.ReadBuffer(cnt, sizeof(cnt));
+    If length(layers) <> cnt Then Begin
+      Raise exception.create('Error, bias and layer dim is different, file invalid.');
+    End;
+    setlength(Bias, cnt);
+    For i := 0 To high(Bias) Do Begin
+      Bias[i] := LoadMNxMFromStream(fs);
+    End;
+  Finally
     fs.free;
-    Raise exception.create('Error, the defined net has a different interface, than the net to load.');
-    exit;
   End;
-  fs.Read(fRecentAverageError, sizeof(fRecentAverageError));
-  // Speichern der Matrizen
-  ui := 0;
-  fs.Read(ui, sizeof(ui));
-  setlength(flayers, ui);
-  For ui := 0 To high(flayers) Do Begin
-    flayers[ui] := LoadMNxMFromStream(fs);
+  // The output of each layer has to fit to the input of the next one
+  Dim := finputDim;
+  For i := 0 To high(layers) Do Begin
+    If (length(layers[i]) <> Dim) Or (Dim = 0) Or (length(Bias[i]) <> 1) Or
+      (length(layers[i, 0]) <> length(Bias[i, 0])) Then Begin
+      Raise exception.create('Error, layer dimensions do not match, file invalid.');
+    End;
+    Dim := length(layers[i, 0]);
   End;
-
-  ui := 0;
-  fs.Read(ui, sizeof(ui));
-  setlength(fBias, ui);
-  If length(fBias) <> length(flayers) Then Begin
-    Raise exception.create('Error, bias and layer dim is different, file invalid.');
-    result := false;
-    fs.free;
+  If Dim <> fOutputDim Then Begin
+    Raise exception.create('Error, layer dimensions do not match, file invalid.');
   End;
-  For ui := 0 To high(fBias) Do Begin
-    fBias[ui] := LoadMNxMFromStream(fs);
+  setlength(flayers, length(layers));
+  setlength(fBias, length(Bias));
+  For i := 0 To high(layers) Do Begin
+    flayers[i] := layers[i];
+    fBias[i] := Bias[i];
   End;
-  fs.free;
+  fRecentAverageError := err;
+  fModified := false;
   result := true;
 End;
 
