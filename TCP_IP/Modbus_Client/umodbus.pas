@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* umodbus.pas                                                     ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -24,6 +24,11 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: a frame was discarded if it arrived in several   *)
+(*                      parts                                                 *)
+(*                      FIX: unsupported function codes and invalid requests  *)
+(*                      are answered with a Modbus exception                  *)
+(*                      FIX: check quantity, byte count and address range     *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -68,6 +73,7 @@ Type
      * 3 = Auswerten Functionscode
      * 4 = Lesen Wortweise, RegCount oft
      * 5 = Empfange RTU CRC
+     * 6 = Rest eines ungültigen Frames überspringen
      *)
     State: Integer; // s.o.
     Socket: TLSocket; // Der Socket an den dieser Record gebunden ist.
@@ -86,6 +92,7 @@ Type
     StartAddress: Integer; // Startaddresse
     RegCount: Integer; // Anzahl der Register
     ByteCount: Integer; // Anzahl der Bytes
+    FrameRest: Integer; // Nur TCP: Anzahl der laut TCP-Header noch fehlenden Bytes des Frames
     ResultingData: Array Of Word; // Empfangspuffer der Daten
     fLastReceiveTimeStamp: int64; // Zeitpunkt der Letzten Empfangenen Nachricht
   End;
@@ -116,6 +123,9 @@ Type
     // Uart Dinger
     Procedure OnReceiveUartDataEvent(Sender: TObject; Data: TBytes);
 
+    Function CheckRequest(Const RR: PReceiveRecord): Byte; // Prüft Anzahl und Addressbereich, 0 = Ok, sonst Modbus Exception Code
+    Procedure SendException(Const RR: PReceiveRecord; ExceptionCode: Byte);
+    Procedure SkipFrame(Const RR: PReceiveRecord; ExceptionCode: Byte); // Verwirft das Frame, der Rest davon wird überlesen
     Procedure HandleReceiveRecord(Const RR: PReceiveRecord; Const Data: TBytes);
     Procedure HandleSendData(Const RR: PReceiveRecord; Const Data: TBytes);
   public
@@ -228,11 +238,13 @@ Begin
   // 2. Es ist schon mehr als 150 ms her, seit das letzte mal Daten über diesen Kanal eingetroffen sind.
   If (Not assigned(RR)) Or (GetTickCount64 - RR^.fLastReceiveTimeStamp > MODBUS_CONNECTION_TIMEOUT) Then Begin
     If (assigned(RR)) And // Drop Package nur, wenn es die Datenstruktur überhaupt gibt und etwas empfangen wurde.
+    (RR^.State <> 6) And // Wurde schon gezählt
     ((RR^.State <> 0) Or (RR^.Counter <> 0)) Then Begin
       inc(FDroppedPackets);
     End;
     RR := ResetPacket(aSocket); // Reset oder initiales Anlegen der Datenstruktur
   End;
+  If RR^.State <> 6 Then RR^.fLastReceiveTimeStamp := GetTickCount64;
   data := Nil;
   setlength(data, 4 * 1024);
   i := asocket.Get(data[0], 4 * 1024);
@@ -253,17 +265,72 @@ Begin
   // 2. Es ist schon mehr als 150 ms her, seit das letzte mal Daten über diesen Kanal eingetroffen sind.
   If (Not assigned(RR)) Or (GetTickCount64 - RR^.fLastReceiveTimeStamp > MODBUS_CONNECTION_TIMEOUT) Then Begin
     If (assigned(RR)) And // Drop Package nur, wenn es die Datenstruktur überhaupt gibt und etwas empfangen wurde.
+    (RR^.State <> 6) And // Wurde schon gezählt
     ((RR^.State <> 1) Or (RR^.Counter <> 0)) Then Begin
       inc(FDroppedPackets);
     End;
     RR := ResetPacket(Nil); // Reset oder initiales Anlegen der Datenstruktur
   End;
+  If RR^.State <> 6 Then RR^.fLastReceiveTimeStamp := GetTickCount64;
   HandleReceiveRecord(rr, data);
+End;
+
+Function TModbusClient.CheckRequest(Const RR: PReceiveRecord): Byte;
+Begin
+  result := 0;
+  Case RR^.FC Of
+    3: Begin
+        If (RR^.RegCount < 1) Or (RR^.RegCount > 125) Then result := 3; // Illegal data value
+      End;
+    16: Begin
+        If (RR^.RegCount < 1) Or (RR^.ByteCount <> RR^.RegCount * 2) Then result := 3; // Illegal data value
+      End;
+  End;
+  If (result = 0) And (RR^.StartAddress + RR^.RegCount > 65536) Then result := 2; // Illegal data address
+End;
+
+Procedure TModbusClient.SendException(Const RR: PReceiveRecord;
+  ExceptionCode: Byte);
+Var
+  outbuf: TBytes;
+Begin
+  outbuf := Nil;
+  If assigned(RR^.Socket) Then Begin
+    setlength(outbuf, 9);
+    outbuf[0] := RR^.ipHeader[0]; // Transaction identifier (high byte)
+    outbuf[1] := RR^.ipHeader[1]; // Transaction identifier (low byte)
+    outbuf[2] := RR^.ipHeader[2]; // Protocol Identifier (high byte)
+    outbuf[3] := RR^.ipHeader[3]; // Protocol Identifier (low byte)
+    outbuf[4] := 0; // Länge der Nachfolgenden Daten in Byte (high byte)
+    outbuf[5] := 3; // Länge der Nachfolgenden Daten in Byte (low byte)
+    outbuf[6] := byte(RR^.ID);
+    outbuf[7] := byte(RR^.FC Or $80);
+    outbuf[8] := ExceptionCode;
+  End
+  Else Begin
+    setlength(outbuf, 3);
+    outbuf[0] := byte(RR^.ID);
+    outbuf[1] := byte(RR^.FC Or $80);
+    outbuf[2] := ExceptionCode;
+  End;
+  HandleSendData(RR, outbuf);
+End;
+
+Procedure TModbusClient.SkipFrame(Const RR: PReceiveRecord; ExceptionCode: Byte
+  );
+Begin
+  inc(FDroppedPackets);
+  RR^.State := 6;
+  // Bei RTU ist die Länge des Frames nicht bekannt, damit kann die CRC nicht geprüft werden -> keine Antwort
+  If Not assigned(RR^.Socket) Then exit;
+  SendException(RR, ExceptionCode);
+  If RR^.FrameRest <= 0 Then ResetPacket(RR^.Socket);
 End;
 
 Procedure TModbusClient.HandleReceiveRecord(Const RR: PReceiveRecord;
   Const Data: TBytes);
 Var
+  ec: Byte;
   ol, i, j: Integer;
   outbuf: TBytes;
   OutwBuf: Array Of Word;
@@ -291,11 +358,13 @@ Out:                   2A 03 08 48 61 67 65 72 00 00 00 31 04
    *)
   outbuf := Nil;
   For i := 0 To High(Data) Do Begin
+    If RR^.State <> 0 Then dec(RR^.FrameRest);
     Case RR^.State Of
       0: Begin // Abschneiden TCP-Header
           RR^.ipHeader[RR^.Counter] := Data[i];
           inc(RR^.Counter);
           If RR^.Counter = 6 Then Begin
+            RR^.FrameRest := (RR^.ipHeader[4] Shl 8) Or RR^.ipHeader[5];
             RR^.State := 1;
           End;
         End;
@@ -310,6 +379,9 @@ Out:                   2A 03 08 48 61 67 65 72 00 00 00 31 04
           RR^.StartAddress := 0;
           RR^.RegCount := 0;
           RR^.ByteCount := 0;
+          If Not (RR^.FC In [3, 6, 16]) Then Begin
+            SkipFrame(RR, 1); // Illegal function
+          End;
         End;
       3: Begin // Lesen Funktionscode Header
           Case RR^.FC Of
@@ -333,6 +405,12 @@ Out:                   2A 03 08 48 61 67 65 72 00 00 00 31 04
                   RR^.State := 4;
                   RR^.Counter := 0;
                   RR^.Counter2 := 0;
+                  ec := CheckRequest(RR);
+                  // Bei RTU darf erst nach der Prüfung der CRC geantwortet werden
+                  If (ec = 3) Or ((ec <> 0) And assigned(RR^.Socket)) Then Begin
+                    SkipFrame(RR, ec);
+                    Continue;
+                  End;
                   setlength(RR^.ResultingData, RR^.RegCount);
                 End;
                 // Funktionscode 6 hat kein RegCount
@@ -347,6 +425,11 @@ Out:                   2A 03 08 48 61 67 65 72 00 00 00 31 04
                 // Kommt eine Anfrage mittels FC 3 Rein, wird sie hier beantwortet
                 If ((RR^.FC = 3) And (RR^.Counter = 4)) Then Begin // Wirkt nur bei FC = 3 -> Senden Antwort
                   If (assigned(rr^.Socket)) Then Begin
+                    ec := CheckRequest(RR);
+                    If ec <> 0 Then Begin
+                      SkipFrame(RR, ec);
+                      Continue;
+                    End;
                     If rr^.ID <> MODBUS_BROADCAST_ID Then Begin // --FC 3, Broadcasts are not existing -> Ignore
                       inc(FHandledPackets);
                       setlength(outbuf, RR^.RegCount * 2 + 9);
@@ -507,6 +590,13 @@ Out:                   2A 03 08 48 61 67 65 72 00 00 00 31 04
               s := s + format('%0.2X ', [outbuf[j]]);
             End;
             If fcrc.CalculateCRC(outbuf) = 0 Then Begin
+              ec := CheckRequest(RR);
+              If ec <> 0 Then Begin
+                inc(FDroppedPackets);
+                SendException(RR, ec);
+                ResetPacket(rr^.Socket);
+                Continue;
+              End;
               Case rr^.FC Of
                 3: Begin // Read Holding Registers
                     If rr^.ID <> MODBUS_BROADCAST_ID Then Begin // --FC 3, Broadcasts are not existing -> Ignore
@@ -572,8 +662,13 @@ Out:                   2A 03 08 48 61 67 65 72 00 00 00 31 04
               End;
             End
             Else Begin
-              inc(FDroppedPackets);
+              SkipFrame(RR, 0);
             End;
+          End;
+        End;
+      6: Begin // Ungültiges Frame, bei TCP ist dessen Ende bekannt, bei RTU geht es nach einer Pause weiter
+          If assigned(RR^.Socket) And (RR^.FrameRest <= 0) Then Begin
+            ResetPacket(RR^.Socket);
           End;
         End;
     End;
