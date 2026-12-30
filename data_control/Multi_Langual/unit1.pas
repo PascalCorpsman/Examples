@@ -55,8 +55,7 @@ Type
     Procedure FormCloseQuery(Sender: TObject; Var CanClose: boolean);
     Procedure FormCreate(Sender: TObject);
     Procedure FormShow(Sender: TObject);
-    Procedure ListBox1MouseUp(Sender: TObject; Button: TMouseButton;
-      Shift: TShiftState; X, Y: Integer);
+    Procedure ListBox1SelectionChange(Sender: TObject; User: boolean);
     Procedure MemoxKeyUp(Sender: TObject; Var Key: Word; Shift: TShiftState);
   private
     { private declarations }
@@ -213,13 +212,12 @@ Begin
 
 End;
 
-Procedure TForm1.ListBox1MouseUp(Sender: TObject; Button: TMouseButton;
-  Shift: TShiftState; X, Y: Integer);
+Procedure TForm1.ListBox1SelectionChange(Sender: TObject; User: boolean);
 Var
   i: integer;
   m: Tmemo;
 Begin
-  If oldindex = ListBox1.ItemIndex Then exit;
+  If (ListBox1.ItemIndex = -1) Or (oldindex = ListBox1.ItemIndex) Then exit;
   If oldindex <> -1 Then Begin
     For i := 0 To PageControl1.PageCount - 1 Do Begin
       m := Tmemo(PageControl1.Pages[i].FindComponent('Memo' + inttostr(i)));
@@ -267,7 +265,7 @@ Var
   i: integer;
 Begin
   For i := 0 To list.Count - 1 Do Begin
-    If pos(lowercase(item), lowercase(list[i])) = 1 Then Begin
+    If pos(lowercase(item) + '=', lowercase(list[i])) = 1 Then Begin
       list[i] := item + '=' + encode(value);
       exit;
     End;
@@ -281,9 +279,9 @@ Var
   suf: String;
 Begin
   For i := 0 To list.Count - 1 Do Begin
-    If pos(lowercase(item), lowercase(list[i])) = 1 Then Begin
+    If pos(lowercase(item) + '=', lowercase(list[i])) = 1 Then Begin
       suf := copy(list[i], pos('=', list[i]) + 1, length(list[i]));
-      result := decode(copy(suf, 2, length(suf) - 2));
+      result := decode(suf);
       exit;
     End;
   End;
