@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* usynapsedownloader                                              04.12.2024 *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -27,6 +27,14 @@
 (*               0.02 - ADD: Abort, cancels a running download                *)
 (*                      FIX: HTTP errors (e.g. 404) were stored as file       *)
 (*                      FIX: existing target was deleted before the download  *)
+(*               0.03 - FIX: Abort crashed with a stack overflow              *)
+(*                      FIX: incomplete downloads after a redirect were       *)
+(*                      stored                                                *)
+(*                      FIX: Follow_Links lost the port and used wrong        *)
+(*                      headers                                               *)
+(*                      FIX: progress after redirects and with lower case or  *)
+(*                      missing Content-Length                                *)
+(*                      FIX: AV if the file could not be written              *)
 (*                                                                            *)
 (******************************************************************************)
 Unit usynapsedownloader;
@@ -48,6 +56,7 @@ Type
   private
     fInstance: THTTPSend;
     aTotalSize, aFileSize: int64;
+    Function Follow_Links(Connection: THTTPSend; BaseURL: String): Boolean;
     Procedure OnHookSocketStatus(Sender: TObject; Reason: THookSocketReason; Const Value: String);
   public
     OnFileDownloadUpdateEvent: TOnFileDownloadUpdateEvent;
@@ -64,11 +73,15 @@ Implementation
 Uses
   ssl_openssl;
 
+{ TSynapesDownloader }
+
 (*
  * Verfolgt 302 und 301 Weiterleitungen
+ * False, wenn die letzte Anfrage nicht vollständig beantwortet wurde
  *)
 
-Procedure Follow_Links(Connection: THTTPSend; BaseURL: String);
+Function TSynapesDownloader.Follow_Links(Connection: THTTPSend; BaseURL: String
+  ): Boolean;
   Function ExtractBaseURL(U: String): String;
   Var
     Prot, User, Pass, Host, Port, Path, Para: String;
@@ -81,31 +94,37 @@ Procedure Follow_Links(Connection: THTTPSend; BaseURL: String);
     Path := '';
     Para := '';
     ParseURL(u, Prot, User, Pass, Host, Port, Path, Para);
-    result := Prot + '://' + host + '/';
+    result := Prot + '://' + host;
+    If (Port <> '80') And (Port <> '443') Then result := result + ':' + Port;
+    result := result + '/';
   End;
 Var
   t: String;
   timeout, i: Integer;
 Begin
+  result := true;
   If BaseURL = '' Then exit;
   BaseURL := ExtractBaseURL(BaseURL);
   timeout := 20;
-  While ((Connection.ResultCode = 303) Or (Connection.ResultCode = 302) Or (Connection.ResultCode = 301)) And (timeout >= 0) Do Begin
+  While result And ((Connection.ResultCode = 303) Or (Connection.ResultCode = 302) Or (Connection.ResultCode = 301)) And (timeout >= 0) Do Begin
     dec(timeout);
     t := '';
     For i := 0 To Connection.Headers.Count - 1 Do Begin
-      If pos('location', lowercase(Connection.Headers[i])) <> 0 Then Begin
+      If pos('location:', lowercase(Connection.Headers[i])) = 1 Then Begin // Nicht Content-Location, Access-Control-Expose-Headers ..
         t := Connection.Headers[i];
         t := copy(t, pos(':', t) + 1, length(t));
         t := trim(t);
-        If pos('http', lowercase(t)) = 0 Then Begin
+        If t = '' Then break;
+        If pos('http', lowercase(t)) <> 1 Then Begin // Relative Links können in den Parametern auch ein http.. haben
           If t[1] = '/' Then delete(t, 1, 1);
           t := BaseURL + t;
         End;
         Connection.Headers.Clear;
         Connection.Document.Clear;
         BaseURL := ExtractBaseURL(t);
-        Connection.HTTPMethod('GET', t);
+        aTotalSize := 0; // Die Antwort mit der Weiterleitung zählt nicht zum Download
+        aFileSize := 0;
+        result := Connection.HTTPMethod('GET', t);
         break;
       End;
     End;
@@ -116,8 +135,6 @@ Begin
   End;
 End;
 
-{ TSynapesDownloader }
-
 Procedure TSynapesDownloader.OnHookSocketStatus(Sender: TObject;
   Reason: THookSocketReason; Const Value: String);
 Var
@@ -127,14 +144,14 @@ Var
 Begin
   If Not assigned(fInstance) Then exit;
   If Abort Then Begin
-    fInstance.Sock.AbortSocket;
+    fInstance.Abort; // Nicht AbortSocket, das ruft wieder OnStatus auf
     exit;
   End;
   If aTotalSize = 0 Then Begin
     // Read Filesize from Header
     For i := 0 To fInstance.Headers.Count - 1 Do Begin
       s := fInstance.Headers[i];
-      If pos('Content-Length:', s) <> 0 Then Begin
+      If pos('content-length:', lowercase(s)) = 1 Then Begin
         sa := s.Split(':');
         If length(sa) = 2 Then Begin
           aTotalSize := StrToInt64Def(trim(sa[1]), 0);
@@ -161,7 +178,9 @@ End;
 
 Destructor TSynapesDownloader.Destroy;
 Begin
-
+  If assigned(fInstance) Then fInstance.free;
+  fInstance := Nil;
+  Inherited Destroy;
 End;
 
 Function TSynapesDownloader.DownloadFile(URL: String; Filename: String
@@ -187,7 +206,7 @@ Begin
   //fInstance.ProxyUser := ProxyUser;
 
   fInstance.Sock.OnStatus := @OnHookSocketStatus;
-  If Not fInstance.HTTPMethod('GET', url) Then Begin
+  If Not (fInstance.HTTPMethod('GET', url) And Follow_Links(fInstance, url)) Then Begin
     s :=
       '\-fInstance.ResultCode: ' + inttostr(fInstance.ResultCode) + ' ; ' + fInstance.ResultString + LineEnding +
       '\-fInstance.Sock.LastError: ' + inttostr(fInstance.Sock.LastError) + ' ; ' + fInstance.Sock.LastErrorDesc + LineEnding +
@@ -197,7 +216,6 @@ Begin
     Raise Exception.Create(s);
     exit;
   End;
-  Follow_Links(fInstance, url);
   If fInstance.ResultCode <> 200 Then Begin
     s := 'Error, ' + url + ': HTTP ' + inttostr(fInstance.ResultCode) + ' ' + fInstance.ResultString;
     fInstance.free;
@@ -208,7 +226,7 @@ Begin
   If fInstance.Document.Size <> 0 Then Begin
     // Fertig melden, hat ja wohl geklappt ;)
     If assigned(OnFileDownloadUpdateEvent) Then Begin
-      OnFileDownloadUpdateEvent(self, aTotalSize, aTotalSize);
+      OnFileDownloadUpdateEvent(self, fInstance.Document.Size, fInstance.Document.Size);
     End;
     dir := ExtractFileDir(Filename);
     If dir <> '' Then Begin
@@ -220,6 +238,7 @@ Begin
         exit;
       End;
     End;
+    f := Nil;
     Try
       f := TFileStream.Create(Filename, fmOpenWrite Or fmCreate);
       f.CopyFrom(fInstance.Document, fInstance.Document.Size);
