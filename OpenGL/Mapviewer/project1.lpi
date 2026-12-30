@@ -94,7 +94,7 @@
     </Target>
     <SearchPaths>
       <IncludeFiles Value="$(ProjOutDir)"/>
-      <OtherUnitFiles Value="..\..\Projects\Sample\DatenSteuerung\synapse;..;..\..\Graphik;..\..\DatenSteuerung;..\..\synapse"/>
+      <OtherUnitFiles Value="..\..\Projects\Sample\DatenSteuerung\synapse;..;..\..\Graphik;..\..\DatenSteuerung;..\..\synapse;..\..\data_control;..\..\graphics"/>
       <UnitOutputDirectory Value="lib\$(TargetCPU)-$(TargetOS)"/>
     </SearchPaths>
     <Linking>

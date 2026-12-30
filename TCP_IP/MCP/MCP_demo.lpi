@@ -19,7 +19,7 @@
           </Target>
           <SearchPaths>
             <IncludeFiles Value="$(ProjOutDir)"/>
-            <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse;..;../../data_control"/>
+            <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse;..;../../DatenSteuerung;../../data_control"/>
             <UnitOutputDirectory Value="lib/$(TargetCPU)-$(TargetOS)"/>
           </SearchPaths>
           <Parsing>
@@ -90,7 +90,7 @@
         <IsPartOfProject Value="True"/>
       </Unit>
       <Unit>
-        <Filename Value="../../data_control/uJSON.pas"/>
+        <Filename Value="../../DatenSteuerung/uJSON.pas"/>
         <IsPartOfProject Value="True"/>
       </Unit>
       <Unit>
@@ -98,7 +98,7 @@
         <IsPartOfProject Value="True"/>
       </Unit>
       <Unit>
-        <Filename Value="../../data_control/uncommenter.pas"/>
+        <Filename Value="../../DatenSteuerung/uncommenter.pas"/>
         <IsPartOfProject Value="True"/>
       </Unit>
     </Units>
@@ -110,7 +110,7 @@
     </Target>
     <SearchPaths>
       <IncludeFiles Value="$(ProjOutDir)"/>
-      <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse;..;../../data_control"/>
+      <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse;..;../../DatenSteuerung;../../data_control"/>
       <UnitOutputDirectory Value="lib/$(TargetCPU)-$(TargetOS)"/>
     </SearchPaths>
     <Linking>
