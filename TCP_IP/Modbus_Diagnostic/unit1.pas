@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* Modbus_diagnostic                                               ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.10                                                         *)
+(* Version     : 0.11                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -37,6 +37,10 @@
 (*                       "Falsch" waren                                       *)
 (*               0.09 - Umstellen auf TLTCPComponent                          *)
 (*               0.10 - show "Connecting" during startup                      *)
+(*               0.11 - FIX: Access violation if the connection is lost or    *)
+(*                      the program is closed during a request                *)
+(*                      FIX: Gui stayed disabled on invalid values            *)
+(*                      FIX: "Invalid floating point operation" on NaN values *)
 (*                                                                            *)
 (******************************************************************************)
 Unit Unit1;
@@ -159,6 +163,8 @@ Type
     Procedure MenuItem1Click(Sender: TObject);
   private
     { private declarations }
+    fBusy: Boolean; // True, solange eine Anfrage läuft (und Modbus damit in Benutzung ist)
+    fConnectionLost: Boolean; // True, wenn die Verbindung während einer Anfrage verloren ging
     Procedure OnTCPDisconnect(aSocket: TLSocket);
     Procedure OnDroppedFrame(Sender: TObject);
   public
@@ -255,7 +261,7 @@ Var
 Begin
   edit3.text := 'Connecting...';
   FormatSettings.DecimalSeparator := '.';
-  Caption := 'Modbus Diagnostic ver. 0.10, by Corpsman, www.Corpsman.de';
+  Caption := 'Modbus Diagnostic ver. 0.11, by Corpsman, www.Corpsman.de';
   Tform(self).Constraints.MaxHeight := Tform(self).Height;
   Tform(self).Constraints.MinHeight := Tform(self).Height;
   Tform(self).Constraints.Maxwidth := Tform(self).width;
@@ -280,9 +286,14 @@ Begin
   (*
    * Verbindungsverlust
    *)
-  If assigned(Modbus) Then
-    Modbus.free;
-  Modbus := Nil;
+  If fBusy Then Begin
+    fConnectionLost := true; // Modbus wird gerade benutzt, freigegeben wird es dann in UnBlockLCL
+  End
+  Else Begin
+    If assigned(Modbus) Then
+      Modbus.free;
+    Modbus := Nil;
+  End;
   //  if assigned(Connection) then -- Mit denen Zeilen gibts ne AV. ohne gehts aber auch *g*
   //    Connection.free;
   //  Connection := Nil;
@@ -312,6 +323,7 @@ Begin
   If assigned(Connection) Then
     Connection.free;
   Connection := Nil;
+  fConnectionLost := false;
   info := form2.RadioGroup1.Items[ini.ReadInteger('General', 'Protocol', 2)] + ' ';
   Case ini.ReadInteger('General', 'Protocol', 2) Of
     0: Begin // TCP
@@ -374,6 +386,7 @@ End;
 
 Procedure TForm1.BlockLCL;
 Begin
+  fBusy := true;
   Edit1.Enabled := false;
   Edit2.Enabled := false;
   ComboBox1.Enabled := false;
@@ -388,6 +401,18 @@ End;
 
 Procedure TForm1.UnBlockLCL;
 Begin
+  fBusy := false;
+  If fConnectionLost Or (Not assigned(ini)) Then Begin
+    fConnectionLost := false;
+    If assigned(Modbus) Then
+      Modbus.free;
+    Modbus := Nil;
+  End;
+  If Not assigned(ini) Then Begin // Das Programm wurde während der Anfrage beendet
+    If assigned(Connection) Then
+      Connection.free;
+    Connection := Nil;
+  End;
   Edit1.Enabled := true;
   Edit2.Enabled := true;
   ComboBox1.Enabled := true;
@@ -491,7 +516,12 @@ Begin
     t4 := ip^;
     t4 := ((t4 And $FFFF) Shl 16) Or ((t4 Shr 16) And $FFFF);
     fp := @t4;
-    e.text := e.text + floattostr(fp^) + ' ';
+    If (t4 And $7FFFFFFF) > $7F800000 Then Begin // NaN, je nach Plattform löst schon das Lesen eine Exception aus
+      e.text := e.text + 'Nan ';
+    End
+    Else Begin
+      e.text := e.text + floattostr(fp^) + ' ';
+    End;
   End;
 
   // 8-Byte Typen
@@ -530,7 +560,12 @@ Begin
       ((tu8 And $FFFF00000000) Shr 16) Or
       ((tu8 And $FFFF000000000000) Shr 48);
     dp := @tu8;
-    e.text := e.text + floattostr(dp^) + ' ';
+    If (tu8 And $7FFFFFFFFFFFFFFF) > $7FF0000000000000 Then Begin // NaN, s.o.
+      e.text := e.text + 'Nan ';
+    End
+    Else Begin
+      e.text := e.text + floattostr(dp^) + ' ';
+    End;
   End;
 End;
 
@@ -541,6 +576,7 @@ Begin
   ini.WriteString('General', 'Size', ComboBox1.Text);
   ini.free;
   ini := Nil;
+  If fBusy Then exit; // Es läuft noch eine Anfrage, freigegeben wird dann in UnBlockLCL
   If assigned(Modbus) Then
     Modbus.free;
   Modbus := Nil;
@@ -551,6 +587,7 @@ End;
 
 Procedure TForm1.FormActivate(Sender: TObject);
 Begin
+  If fBusy Then exit;
   Edit44.text := '';
   ReLoadModbusDevice();
 End;
@@ -574,37 +611,39 @@ Var
 Begin
   If assigned(Modbus) Then Begin
     BlockLCL();
-    memo1.clear;
-    cnt := 1 Shl (ComboBox1.ItemIndex + 1);
-    If strtointdef(edit1.text, 50) = 0 Then Begin
-      showmessage('Error broadcast not allowed on read.');
+    Try
+      memo1.clear;
+      cnt := 1 Shl (ComboBox1.ItemIndex + 1);
+      If strtointdef(edit1.text, 50) = 0 Then Begin
+        showmessage('Error broadcast not allowed on read.');
+        exit;
+      End;
+      w := modbus.ReadHoldingRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), cnt Div 2, ini.ReadInteger('General', 'Timeout', 5000));
+      If assigned(w) Then Begin
+        wt := Nil;
+        //w[0] := 65535;
+        // 1:1 Mapping
+        Visualize(4, w);
+        setlength(wt, length(w));
+        // Wortweise Vertauscht
+        For i := 0 To high(w) Do Begin
+          wt[i] := w[WordSwapIndex(i)];
+        End;
+        Visualize(14, wt);
+        // Byteweise Vertauscht
+        For i := 0 To high(w) Do Begin
+          wt[i] := ((w[i] Shr 8) And $FF) Or ((w[i] Shl 8) And $FF00);
+        End;
+        Visualize(24, wt);
+        // Wortweise und Byteweise Vertauscht
+        For i := 0 To high(w) Do Begin
+          wt[i] := ((w[WordSwapIndex(i)] Shr 8) And $FF) Or ((w[WordSwapIndex(i)] Shl 8) And $FF00);
+        End;
+        Visualize(34, wt);
+      End;
+    Finally
       UnBlockLCL();
-      exit;
     End;
-    w := modbus.ReadHoldingRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), cnt Div 2, ini.ReadInteger('General', 'Timeout', 5000));
-    If assigned(w) Then Begin
-      wt := Nil;
-      //w[0] := 65535;
-      // 1:1 Mapping
-      Visualize(4, w);
-      setlength(wt, length(w));
-      // Wortweise Vertauscht
-      For i := 0 To high(w) Do Begin
-        wt[i] := w[WordSwapIndex(i)];
-      End;
-      Visualize(14, wt);
-      // Byteweise Vertauscht
-      For i := 0 To high(w) Do Begin
-        wt[i] := ((w[i] Shr 8) And $FF) Or ((w[i] Shl 8) And $FF00);
-      End;
-      Visualize(24, wt);
-      // Wortweise und Byteweise Vertauscht
-      For i := 0 To high(w) Do Begin
-        wt[i] := ((w[WordSwapIndex(i)] Shr 8) And $FF) Or ((w[WordSwapIndex(i)] Shl 8) And $FF00);
-      End;
-      Visualize(34, wt);
-    End;
-    UnBlockLCL();
   End;
 End;
 
@@ -671,15 +710,18 @@ Begin
     exit;
   End;
   BlockLCL();
-  memo1.clear;
-  i := strtoint(Edit44.text);
-  w := Nil;
-  setlength(w, 1);
-  move(i, w[0], 2);
-  If Not Modbus.WriteMultipleRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), w, ini.ReadInteger('General', 'Timeout', 5000)) Then Begin
-    showmessage('Some, error occoured please check communication log.');
+  Try
+    memo1.clear;
+    i := strtoint(Edit44.text);
+    w := Nil;
+    setlength(w, 1);
+    move(i, w[0], 2);
+    If Not Modbus.WriteMultipleRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), w, ini.ReadInteger('General', 'Timeout', 5000)) Then Begin
+      showmessage('Some, error occoured please check communication log.');
+    End;
+  Finally
+    UnBlockLCL();
   End;
-  UnBlockLCL();
 End;
 
 Procedure TForm1.Button4Click(Sender: TObject);
@@ -692,16 +734,19 @@ Begin
     exit;
   End;
   BlockLCL();
-  memo1.clear;
-  i := strtoint(Edit44.text);
-  w := Nil;
-  setlength(w, 2);
-  w[0] := ((i Shr 16) And $FFFF);
-  w[1] := (i And $FFFF);
-  If Not Modbus.WriteMultipleRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), w, ini.ReadInteger('General', 'Timeout', 5000)) Then Begin
-    showmessage('Some, error occoured please check communication log.');
+  Try
+    memo1.clear;
+    i := strtoint(Edit44.text);
+    w := Nil;
+    setlength(w, 2);
+    w[0] := ((i Shr 16) And $FFFF);
+    w[1] := (i And $FFFF);
+    If Not Modbus.WriteMultipleRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), w, ini.ReadInteger('General', 'Timeout', 5000)) Then Begin
+      showmessage('Some, error occoured please check communication log.');
+    End;
+  Finally
+    UnBlockLCL();
   End;
-  UnBlockLCL();
 End;
 
 Procedure TForm1.Button5Click(Sender: TObject);
@@ -714,16 +759,19 @@ Begin
     exit;
   End;
   BlockLCL();
-  memo1.clear;
-  i := strtoint(Edit44.text);
-  w := Nil;
-  setlength(w, 2);
-  w[0] := ((i Shr 16) And $FFFF);
-  w[1] := (i And $FFFF);
-  If Not Modbus.WriteMultipleRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), w, ini.ReadInteger('General', 'Timeout', 5000)) Then Begin
-    showmessage('Some, error occoured please check communication log.');
+  Try
+    memo1.clear;
+    i := strtoint(Edit44.text);
+    w := Nil;
+    setlength(w, 2);
+    w[0] := ((i Shr 16) And $FFFF);
+    w[1] := (i And $FFFF);
+    If Not Modbus.WriteMultipleRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), w, ini.ReadInteger('General', 'Timeout', 5000)) Then Begin
+      showmessage('Some, error occoured please check communication log.');
+    End;
+  Finally
+    UnBlockLCL();
   End;
-  UnBlockLCL();
 End;
 
 Procedure TForm1.Button6Click(Sender: TObject);
@@ -736,15 +784,18 @@ Begin
     exit;
   End;
   BlockLCL();
-  memo1.clear;
-  i := strtoint(Edit44.text);
-  w := Nil;
-  setlength(w, 1);
-  move(i, w[0], 2);
-  If Not Modbus.WriteMultipleRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), w, ini.ReadInteger('General', 'Timeout', 5000)) Then Begin
-    showmessage('Some, error occoured please check communication log.');
+  Try
+    memo1.clear;
+    i := strtoint(Edit44.text);
+    w := Nil;
+    setlength(w, 1);
+    move(i, w[0], 2);
+    If Not Modbus.WriteMultipleRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), w, ini.ReadInteger('General', 'Timeout', 5000)) Then Begin
+      showmessage('Some, error occoured please check communication log.');
+    End;
+  Finally
+    UnBlockLCL();
   End;
-  UnBlockLCL();
 End;
 
 Procedure TForm1.Button7Click(Sender: TObject);
@@ -758,16 +809,19 @@ Begin
     exit;
   End;
   BlockLCL();
-  memo1.clear;
-  i := strtofloat(Edit44.text);
-  w := Nil;
-  setlength(w, 2);
-  w[0] := ((j Shr 16) And $FFFF);
-  w[1] := (j And $FFFF);
-  If Not Modbus.WriteMultipleRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), w, ini.ReadInteger('General', 'Timeout', 5000)) Then Begin
-    showmessage('Some, error occoured please check communication log.');
+  Try
+    memo1.clear;
+    i := strtofloat(Edit44.text);
+    w := Nil;
+    setlength(w, 2);
+    w[0] := ((j Shr 16) And $FFFF);
+    w[1] := (j And $FFFF);
+    If Not Modbus.WriteMultipleRegisters(strtointdef(edit1.text, 50), strtointdef(edit2.text, 0), w, ini.ReadInteger('General', 'Timeout', 5000)) Then Begin
+      showmessage('Some, error occoured please check communication log.');
+    End;
+  Finally
+    UnBlockLCL();
   End;
-  UnBlockLCL();
 End;
 
 Procedure TForm1.Button8Click(Sender: TObject);
