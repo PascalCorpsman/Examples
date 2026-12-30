@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uLinedit.pas                                                    15.04.2025 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -23,6 +23,7 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: DelPoint ignored aIndex if called by code        *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uLineEdit;
@@ -182,7 +183,7 @@ Var
 Begin
   result := false;
   If (aIndex <= 0) Or (aIndex >= High(fPoints)) Then exit; // der 1. und der letzte dürfen nicht gelöscht werden
-  For i := fSelectedPoint To high(fPoints) - 1 Do Begin
+  For i := aIndex To high(fPoints) - 1 Do Begin
     fPoints[i] := fPoints[i + 1];
   End;
   SetLength(fPoints, high(fPoints));
