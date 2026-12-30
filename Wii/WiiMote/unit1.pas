@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* Wiimote demo                                                    ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -23,6 +23,8 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: access violation, if the device could not be     *)
+(*                      created                                               *)
 (*                                                                            *)
 (******************************************************************************)
 Unit Unit1;
@@ -105,7 +107,7 @@ End;
 
 Procedure TForm1.FormCreate(Sender: TObject);
 Begin
-  caption := 'Wiimote demo ver. 0.01';
+  caption := 'Wiimote demo ver. 0.02';
   XWiiMonitor := TXWiiMonitor.Create();
   XWiiMote := Nil;
   accelOffx := 0;
@@ -164,14 +166,15 @@ Begin
 
   // 3. Wenn Devices gefunden wurden versuchen wir diese zu erstellen
   XWiiMote := XWiiMonitor.CreateXWiiMote(sl[0]);
+  If Not assigned(XWiiMote) Then Begin
+    sl.free;
+    showmessage('Error, unable to create device.');
+    exit;
+  End;
   label1.caption := sl[0] + LineEnding +
     'Devtype: ' + XWiiMote.get_devtype() + LineEnding +
     'Extension: ' + XWiiMote.get_extension();
   sl.free;
-  If Not assigned(XWiiMote) Then Begin
-    showmessage('Error, unable to create device.');
-    exit;
-  End;
   InCalibration := false;
   accelOffx := 0;
   accelOffy := 0;
