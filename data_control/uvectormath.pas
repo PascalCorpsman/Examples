@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uvectormath.pas                                                 12.11.2014 *)
 (*                                                                            *)
-(* Version     : 0.24                                                         *)
+(* Version     : 0.25                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -68,6 +68,13 @@
 (*               0.22 Made uvectormath.inc not used by default                *)
 (*               0.23 Add PointsToVoronoiPolygons                             *)
 (*               0.24 ADD helpers for 2D / 3D calculations                    *)
+(*               0.25 - FIX: Determinant NxM (sign, zeros, changed the        *)
+(*                      matrix of the caller), PointsToVoronoiPolygons,       *)
+(*                      PointsToConvexHull (points on a line),                *)
+(*                      PointsToDelaunayTriangleList, IntersectOOBB,          *)
+(*                      CalculatePointLineDistance, Mod2, RandomRange,        *)
+(*                      PointArrIsConvexPolygon, AngleV2_2 = 360,             *)
+(*                      LoadMNxMFromStream with invalid data                  *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uvectormath;
@@ -1071,7 +1078,7 @@ Begin
     result := a Mod b;
   End
   Else Begin
-    result := b - ((-a) Mod b);
+    result := (b - ((-a) Mod b)) Mod b; // Ohne das 2. Mod wird aus -b => b statt 0
   End;
 End;
 
@@ -1098,7 +1105,7 @@ Begin
     b := i;
   End;
   i := b - a;
-  result := random() + a;
+  result := random() * i + a;
 End;
 
 (*
@@ -1336,35 +1343,48 @@ End;
 
 Procedure SaveMNxMToStream(Const Stream: TStream; Const Data: TMatrixNxM);
 Var
-  i, j: UInt32;
+  cols, rows: UInt32;
+  i, j: Integer;
 Begin
   // Speichern der Dimension
-  i := length(data);
-  stream.Write(i, sizeof(i));
-  j := length(data[0]);
-  stream.Write(j, sizeof(j));
+  cols := length(data);
+  stream.WriteBuffer(cols, sizeof(cols));
+  rows := 0;
+  If cols <> 0 Then rows := length(data[0]);
+  stream.WriteBuffer(rows, sizeof(rows));
   For i := 0 To high(data) Do Begin
     For j := 0 To high(data[i]) Do Begin
-      stream.Write(data[i, j], sizeof(data[i, j]));
+      stream.WriteBuffer(data[i, j], sizeof(data[i, j]));
     End;
   End;
 End;
 
 Function LoadMNxMFromStream(Const Stream: TStream): TMatrixNxM;
+Const
+  BlockSize = 4096;
 Var
-  i, j: UInt32;
+  cols, rows, i, j, k: UInt32;
 Begin
   result := Nil;
-  // Speichern der Dimension
+  // Laden der Dimension
+  cols := 0;
+  stream.ReadBuffer(cols, sizeof(cols));
+  rows := 0;
+  stream.ReadBuffer(rows, sizeof(rows));
+  If rows = 0 Then exit;
+  // Der Speicher wächst mit den gelesenen Daten, so führen defekte Dimensionen
+  // zu einem EReadError und nicht zu einer riesigen Allokation
   i := 0;
-  stream.Read(i, sizeof(i));
-  j := 0;
-  stream.Read(j, sizeof(j));
-  setlength(Result, i, j);
-  For i := 0 To high(Result) Do Begin
-    For j := 0 To high(Result[i]) Do Begin
-      stream.Read(Result[i, j], sizeof(Result[i, j]));
+  While i < cols Do Begin
+    setlength(Result, i + 1);
+    j := 0;
+    While j < rows Do Begin
+      k := min(rows - j, BlockSize);
+      setlength(Result[i], j + k);
+      stream.ReadBuffer(Result[i, j], k * sizeof(TBaseType));
+      j := j + k;
     End;
+    inc(i);
   End;
 End;
 
@@ -1686,7 +1706,7 @@ Begin
   End;
   result := av2 - av1;
   If result < 0 Then result := result + 360;
-  If result > 360 Then result := result - 360;
+  If result >= 360 Then result := result - 360;
 End;
 
 Function CrossV2(Const a, b: Tvector2): Tvector2;
@@ -1861,6 +1881,7 @@ Var
 Begin
   result := 0;
   If length(m) <> (length(m[0])) Then Raise exception.Create('uvectormath.Determinant: No NxN-Matrix.');
+  setlength(m, length(m), length(m)); // Dynamische Arrays sind Referenzen, ohne eigene Kopie würde die Matrix des Aufrufers verändert
   s := 1; // Das Vorzeichen der Determinante ändert sich immer dann, wenn 2 Zeilen / Spalten mit einander Vertauscht werden
   p := 1; // Das Produkt mit dem die Determinante am Schluss multipliziert werden muss
   // Herstellen der Dreiecksmatrix
@@ -1872,8 +1893,8 @@ Begin
           // Tausche Zeile X mit Zeile Y
           SwapRow(x, y);
           s := -1 * s;
+          break;
         End;
-        break;
       End;
     End;
     If m[x, x] = 0 Then Begin
@@ -1883,8 +1904,8 @@ Begin
           // Tausche Spalte X mit Spalte Y
           SwapCol(x, y);
           s := -1 * s;
+          break;
         End;
-        break;
       End;
     End;
     If m[x, x] = 0 Then Begin
@@ -1907,7 +1928,7 @@ Begin
     End;
   End;
   // Nun ist die Berechnung der Determinante einfach
-  result := p;
+  result := s * p;
   For x := 0 To high(M) Do Begin
     result := result * m[x, x];
   End;
@@ -2622,13 +2643,9 @@ Begin
 End;
 
 Function PointArrIsConvexPolygon(Const Points: TVector2Array): Boolean;
-Const
-  pi2 = pi * 2;
-
 Var
   i, ip1, im1: Integer;
-  ai: Double;
-  a, b: TVector2;
+  ax, ay, bx, by, ai: Double;
   mode: Shortint; // 1 = alle Winkel müssen >= 180 sein, -1 alle Winkel müssen <= 180 sein
 Begin
   // Wenn es nur 2 oder Weniger Punkte
@@ -2647,29 +2664,33 @@ Begin
       ip1 := (i + 1) Mod (high(points) + 1);
       im1 := (i + high(points)) Mod (high(points) + 1);
       // Ermitteln des Winkels zwischen den Punkten im1, i, ip1
-      a := SubV2(points[im1], points[i]);
-      b := SubV2(points[ip1], points[i]);
-      ai := arctan2(b.y, b.x) - arctan2(a.y, a.x);
-      While ai > pi2 Do
-        ai := ai - pi2;
-      While ai < 0 Do
-        ai := ai + pi2;
-      // Ermitteln des Drehsinnes des Polygones
-      If mode = 0 Then Begin
-        If ai <> pi Then Begin
-          If ai > pi Then
-            mode := 1
-          Else
-            Mode := -1;
-        End;
-      End
-      Else Begin
-        // überprüfen, ob die Winkel dem Drehsinn entsprechen
-        If (Mode = 1) And (ai < pi) Then Begin
+      ax := Double(points[im1].x) - points[i].x;
+      ay := Double(points[im1].y) - points[i].y;
+      bx := Double(points[ip1].x) - points[i].x;
+      by := Double(points[ip1].y) - points[i].y;
+      ai := ax * by - ay * bx; // > 0 = Winkel < 180, < 0 = Winkel > 180
+      If ai = 0 Then Begin
+        // Punkt liegt auf einer Kante, oder die Kante läuft auf sich selbst zurück
+        If ax * bx + ay * by > 0 Then Begin
           result := false;
           exit;
         End;
-        If (Mode = -1) And (ai > pi) Then Begin
+        Continue;
+      End;
+      // Ermitteln des Drehsinnes des Polygones
+      If mode = 0 Then Begin
+        If ai < 0 Then
+          mode := 1
+        Else
+          Mode := -1;
+      End
+      Else Begin
+        // überprüfen, ob die Winkel dem Drehsinn entsprechen
+        If (Mode = 1) And (ai > 0) Then Begin
+          result := false;
+          exit;
+        End;
+        If (Mode = -1) And (ai < 0) Then Begin
           result := false;
           exit;
         End;
@@ -2690,9 +2711,17 @@ Function PointsToConvexHull(Const Points: TVector2Array): TVector2Array;
 
   // rightturn_2(p, q, r)
   //   <=> p is right of all directed lines from q to r
+  //       if all are on the same line, the one that is farther away from p wins
   Function rightturn_2(p, q, r: TVector2): Boolean;
+  Var
+    qx, qy, rx, ry, c: Double;
   Begin
-    result := (q.x - p.x) * (r.y - p.y) < (q.y - p.y) * (r.x - p.x);
+    qx := Double(q.x) - p.x;
+    qy := Double(q.y) - p.y;
+    rx := Double(r.x) - p.x;
+    ry := Double(r.y) - p.y;
+    c := qx * ry - qy * rx;
+    result := (c < 0) Or ((c = 0) And (sqr(rx) + sqr(ry) > sqr(qx) + sqr(qy)));
   End;
 
 Var
@@ -2726,7 +2755,7 @@ Begin
           q_next := i;
       q_now := q_next;
       q_next := p_start;
-    Until (p_start = q_now);
+    Until (p_start = q_now) Or (h > high(result));
     // Beschränken der Ausgabe auf die Hin sortierte Convexe Hülle
     setlength(result, h);
   End
@@ -3105,7 +3134,7 @@ Const
 Type
 
   TInternal = Record
-    x, y: TBaseType; // The coords of the original points
+    x, y: Double; // The coords of the original points
     oldindex: integer; // pointer to the original points
   End;
 
@@ -3117,7 +3146,7 @@ Type
     va: Integer; // Index, of the 2. point in triangle, counterclockwise
     vv2: Integer; // Index, of the 3. point in triangle, counterclockwise
     PreCalc: boolean; // True if xy, yc, r are defined
-    xc, yc, r: TBaseType; // Center and radius of the circumcircle
+    xc, yc, r: Double; // Center and radius of the circumcircle
     Complete: Boolean; // If True, then all calculations of this triangle are finished (triangle will never be changed again)
   End;
 
@@ -3129,7 +3158,7 @@ Var
   Var
     h: TInternal;
     l, r: Integer;
-    p: TBaseType;
+    p: Double;
   Begin
     If Li < Re Then Begin
       p := Vertex[Trunc((li + re) / 2)].x; // read pivot
@@ -3153,8 +3182,8 @@ Var
     End;
   End;
 
-  Function InCircle(xp, yp: Tbasetype; // Point to insert
-    Out xc: TBaseType; Out yc: TBaseType; Out r: TBaseType;
+  Function InCircle(xp, yp: Double; // Point to insert
+    Out xc: Double; Out yc: Double; Out r: Double;
     j: Integer // Pointer to triangle
     ): Boolean;
     //Return TRUE if the point (xp,yp) lies inside the circumcircle
@@ -3162,54 +3191,50 @@ Var
     //The circumcircle centre is returned in (xc,yc) and the radius r
     //NOTE: A point on the edge is inside the circumcircle
   Var
-    dx: TBaseType;
-    dy: TBaseType;
-    rsqr: TBaseType;
-    drsqr: TBaseType;
-    Circle: TCircle;
+    a0, a1, c0, c1, det, asq, csq: Double;
+    b: TInternal;
   Begin
     //Check if xc,yc and r have already been calculated
-    If Triangle[j].PreCalc Then Begin
-      xc := Triangle[j].xc;
-      yc := Triangle[j].yc;
-      r := Triangle[j].r;
-      rsqr := r * r;
-      dx := xp - xc;
-      dy := yp - yc;
-      drsqr := dx * dx + dy * dy;
-    End
-    Else Begin
-      circle := PointsToCircumCircle(
-        v2(Vertex[Triangle[j].vv0].x, Vertex[Triangle[j].vv0].y),
-        v2(Vertex[Triangle[j].va].x, Vertex[Triangle[j].va].y),
-        v2(Vertex[Triangle[j].vv2].x, Vertex[Triangle[j].vv2].y)
-        );
-      circle.radius := abs(circle.radius);
+    If Not Triangle[j].PreCalc Then Begin
+      // The same as PointsToCircumCircle, but the outer triangle needs the precision of double
+      b := Vertex[Triangle[j].va];
+      a0 := Vertex[Triangle[j].vv0].x - b.x;
+      a1 := Vertex[Triangle[j].vv0].y - b.y;
+      c0 := Vertex[Triangle[j].vv2].x - b.x;
+      c1 := Vertex[Triangle[j].vv2].y - b.y;
+      det := a0 * c1 - c0 * a1;
+      If det = 0 Then Begin // All 3 points on a line
+        xc := (a0 + c0) / 3;
+        yc := (a1 + c1) / 3;
+      End
+      Else Begin
+        det := 0.5 / det;
+        asq := sqr(a0) + sqr(a1);
+        csq := sqr(c0) + sqr(c1);
+        xc := det * (asq * c1 - csq * a1);
+        yc := det * (csq * a0 - asq * c0);
+      End;
       Triangle[j].PreCalc := true;
-      Triangle[j].xc := circle.Center.x;
-      Triangle[j].yc := circle.Center.y;
-      Triangle[j].r := circle.radius;
-      xc := circle.Center.x;
-      yc := circle.Center.y;
-      r := circle.radius;
-      rsqr := circle.radius * circle.radius;
-      dx := xp - circle.Center.x;
-      dy := yp - circle.Center.y;
-      drsqr := dx * dx + dy * dy;
+      Triangle[j].r := sqrt(sqr(xc) + sqr(yc));
+      Triangle[j].xc := xc + b.x;
+      Triangle[j].yc := yc + b.y;
     End;
-    result := drsqr <= rsqr;
+    xc := Triangle[j].xc;
+    yc := Triangle[j].yc;
+    r := Triangle[j].r;
+    result := sqr(xp - xc) + sqr(yp - yc) <= sqr(r);
   End;
 
 Var
   i, j, k: Integer; // Loop Counters
   maxx, maxy, minx, miny: TBaseType; // To Calculate die Points boundingbox
-  dmax: TBaseType; // The Max Dimension in the boundingbox
-  ymid, xmid: TBaseType; // The Center of the boundingbox
+  dmax: Double; // The Max Dimension in the boundingbox
+  ymid, xmid: Double; // The Center of the boundingbox
   NTri: Integer; // Counter for all triangles
   NEdge: Integer; // Counter for all edges
   NVert: integer; // Counter for all Vertices
   inc: Boolean; // True if new point lies within actual triangle and triangle needs partitioning
-  xc, yc, r: TBaseType; // Return Parameters from InCircle calculating the Actual Triangle
+  xc, yc, r: Double; // Return Parameters from InCircle calculating the Actual Triangle
   Edges: Array[0..1] Of Array Of integer; // All Edges
 Begin
   // to less points
@@ -3241,7 +3266,7 @@ Begin
     maxx := max(maxx, Points[i].x);
     maxy := max(maxy, Points[i].y);
     minx := min(minx, Points[i].x);
-    miny := min(miny, Points[0].y);
+    miny := min(miny, Points[i].y);
     (*
      * double points are not allowed in point set.
      * if you are shure, that there where only different points you can set CheckForDoublePoints to false
@@ -3259,8 +3284,8 @@ Begin
   QuickSort(1, nvert);
   // The Outer Triangle has to be far away, otherwise there could be some seldom
   // cases in which the convex hul is not calculated correct.
-  // Unfortunatulely, if you choose "20" to large (e.g. 100) there come some other errors (in the circumcircle routine)
-  dmax := max(maxx - minx, maxy - miny) * 20;
+  // Such a large factor is only possible, because InCircle calculates with double
+  dmax := max(maxx - minx, maxy - miny) * 1000;
   xmid := (maxx + minx) / 2;
   ymid := (maxy + miny) / 2;
   Vertex[nvert + 1].oldindex := -1;
@@ -3401,95 +3426,30 @@ Begin
 End;
 
 (*
- * The following code is more or less a FreePascal Port of:
- * https://gist.github.com/isedgar/ac26c58e3eb2934623a8b8bc89611b64
+ * Every cell starts as the bounding box and is cut by the perpendicular bisectors
+ * to all other points (Sutherland Hodgman clipping)
  *)
 
 Function PointsToVoronoiPolygons(Const Points: TVector2Array; TopLeft,
   BottomRight: TVector2): TVoronoi;
 
-// Calculates the perpendicular line between A and B
-
-  Function TwoPointsBisector(Const A, B: TVector2): Tvector3;
-  Var
-    Mid: TVector2;
+// < 0 if P is closer to A than to B, 0 = on the perpendicular line between A and B
+  Function SideOfBisector(Const A, B, P: TVector2): Double;
   Begin
-    Mid.x := (A.x + B.x) / 2;
-    Mid.y := (A.y + B.y) / 2;
-
-    Result.x := B.x - A.x;
-    Result.y := B.y - A.y;
-    Result.z := -Mid.x * Result.x - Mid.y * Result.y;
+    result :=
+      (P.x - (Double(A.x) + B.x) / 2) * (Double(B.x) - A.x) +
+      (P.y - (Double(A.y) + B.y) / 2) * (Double(B.y) - A.y);
   End;
 
-  (*
-   * Calculates the point between a and b that lies on line, false if not existing
-   *)
-  Function LineAndSegmentIntersection(Const Line: Tvector3; Const A, B: TVector2;
-    Out P: TVector2): Boolean;
-  Var
-    AB: Tvector3;
-    C: Tvector3;
-
-    IsVertical, IsHorizontal: Boolean;
-    IsEndpointX, IsEndpointY: Boolean;
-    IsBetweenXAxis, IsBetweenYAxis, IsBetweenAB: Boolean;
-  Begin
-    Result := False;
-
-    AB.x := A.y - B.y;
-    AB.y := B.x - A.x;
-    AB.z := A.x * B.y - B.x * A.y;
-
-    { Parallel lines check – 1:1 }
-    If Equal(Line.x / Line.y, AB.x / AB.y) And
-      Equal(Line.z / Line.y, AB.z / AB.y) Then
-      Exit;
-
-    C := CrossV3(Line, AB);
-
-    If Equal(C.z, 0) Then Exit;
-
-    P.x := C.x / C.z;
-    P.y := C.y / C.z;
-
-    IsVertical := Equal(A.x, B.x);
-    IsHorizontal := Equal(A.y, B.y);
-
-    IsEndpointY := Equal(P.y, A.y) Or Equal(P.y, B.y);
-    IsEndpointX := Equal(P.x, A.x) Or Equal(P.x, B.x);
-
-    IsBetweenXAxis := (P.x < A.x) <> (P.x < B.x);
-    IsBetweenYAxis := (P.y < A.y) <> (P.y < B.y);
-
-    IsBetweenAB := IsBetweenXAxis And IsBetweenYAxis;
-
-    If IsVertical And (IsEndpointY Or IsBetweenYAxis) Then
-      Result := True
-    Else If IsHorizontal And (IsEndpointX Or IsBetweenXAxis) Then
-      Result := True
-    Else If IsBetweenAB Then
-      Result := True;
-  End;
 Var
-  XLeft, YBottom, XRight, YTop: Double;
-  VoronoiBox: TVector2Array;
-
-  i, j, k, n, m: Integer;
-
-  Cell, NewCell: TVector2Array;
-  CurrentSite, NextSite: TVector2;
-  Bisector: Tvector3;
-
-  v1, v2_, CurrentVertex, NextVertex: TVector2;
-  FirstIntersection, SecondIntersection: TVector2;
-  HasFirstIntersection, HasSecondIntersection: Boolean;
-
-  FirstIntersectionIndex, SecondIntersectionIndex: Integer;
+  XLeft, YBottom, XRight, YTop: TBaseType;
+  VoronoiBox, Cell, NewCell: TVector2Array;
+  i, j, k: Integer;
+  NextVertex: TVector2;
+  d1, d2: Double;
 Begin
   result := Nil;
-  n := Length(Points);
-  SetLength(result, n); // Each point generates exakt 1 polygon ;)
+  SetLength(result, Length(Points)); // Each point generates exakt 1 polygon ;)
 
   // The Boundingbox every cell starts with this one
   XLeft := min(TopLeft.x, BottomRight.x);
@@ -3504,123 +3464,24 @@ Begin
   VoronoiBox[2] := v2(XRight, YBottom);
   VoronoiBox[3] := v2(XLeft, YBottom);
 
-  For i := 0 To n - 1 Do Begin
+  For i := 0 To high(Points) Do Begin
     Cell := VoronoiBox;
-
-    CurrentSite := Points[i];
-
-    For j := 0 To n - 1 Do Begin
-      If i = j Then Continue;
-
-      m := Length(Cell);
+    For j := 0 To high(Points) Do Begin
+      If (i = j) Or ((Points[i].x = Points[j].x) And (Points[i].y = Points[j].y)) Then Continue;
+      // Keep only the part of the cell, that is closer to Points[i] than to Points[j]
       NewCell := Nil;
-
-      NextSite := Points[j];
-      Bisector := TwoPointsBisector(CurrentSite, NextSite);
-
-      If (Bisector.x = 0) And (Bisector.y = 0) Then Continue;
-
-      HasFirstIntersection := False;
-
-      For k := 0 To m - 1 Do Begin
-        CurrentVertex := Cell[k];
-        NextVertex := Cell[(k + 1) Mod m];
-
-        HasFirstIntersection :=
-          LineAndSegmentIntersection(
-          Bisector, CurrentVertex, NextVertex, FirstIntersection
-          );
-
-        If HasFirstIntersection Then Begin
-          If Equal(FirstIntersection, NextVertex) Then Begin
-            SetLength(NewCell, Length(NewCell) + 1);
-            NewCell[High(NewCell)] := NextVertex;
-
-            SetLength(NewCell, Length(NewCell) + 1);
-            NewCell[High(NewCell)] := Cell[(k + 2) Mod m];
-
-            FirstIntersectionIndex := (k + 2) Mod m;
-          End
-          Else Begin
-            SetLength(NewCell, Length(NewCell) + 1);
-            NewCell[High(NewCell)] := FirstIntersection;
-
-            SetLength(NewCell, Length(NewCell) + 1);
-            NewCell[High(NewCell)] := NextVertex;
-
-            FirstIntersectionIndex := (k + 1) Mod m;
-          End;
-          Break;
-        End;
-      End;
-
-      If Length(NewCell) = 0 Then
-        NewCell := Cell
-      Else Begin
-        HasSecondIntersection := False;
-
-        k := FirstIntersectionIndex;
-        While k < m Do Begin
-          CurrentVertex := Cell[k];
-          NextVertex := Cell[(k + 1) Mod m];
-
-          HasSecondIntersection :=
-            LineAndSegmentIntersection(
-            Bisector, CurrentVertex, NextVertex, SecondIntersection
-            );
-
-          If HasSecondIntersection Then Begin
-            SetLength(NewCell, Length(NewCell) + 1);
-            NewCell[High(NewCell)] := SecondIntersection;
-            SecondIntersectionIndex := k + 1;
-            Break;
-          End
-          Else Begin
-            SetLength(NewCell, Length(NewCell) + 1);
-            NewCell[High(NewCell)] := NextVertex;
-          End;
-
-          Inc(k);
-        End;
-
-        If Not PointInPolygon(CurrentSite, NewCell) Then Begin
-          If Equal(
-            SecondIntersection,
-            Cell[SecondIntersectionIndex Mod m]
-            ) Then
-            SetLength(NewCell, 0)
-          Else Begin
-            SetLength(NewCell, 1);
-            NewCell[0] := SecondIntersection;
-          End;
-
-          k := SecondIntersectionIndex;
-          While ((k Mod m) > FirstIntersectionIndex) Or
-            ((k Mod m) < FirstIntersectionIndex) Do Begin
-            v1 := Cell[k Mod m];
-            v2_ := Cell[(k + 1) Mod m];
-
-            If Not Equal(v1, v2_) Then Begin
-              SetLength(NewCell, Length(NewCell) + 1);
-              NewCell[High(NewCell)] := v1;
-            End;
-
-            Inc(k);
-          End;
-
-          If Not Equal(FirstIntersection, v1) Then Begin
-            SetLength(NewCell, Length(NewCell) + 1);
-            NewCell[High(NewCell)] := FirstIntersection;
-          End;
+      For k := 0 To high(Cell) Do Begin
+        NextVertex := Cell[(k + 1) Mod Length(Cell)];
+        d1 := SideOfBisector(Points[i], Points[j], Cell[k]);
+        d2 := SideOfBisector(Points[i], Points[j], NextVertex);
+        If d1 <= 0 Then NewCell.Push(Cell[k]);
+        If ((d1 < 0) And (d2 > 0)) Or ((d1 > 0) And (d2 < 0)) Then Begin
+          NewCell.Push(Cell[k] + (d1 / (d1 - d2)) * (NextVertex - Cell[k]));
         End;
       End;
       Cell := NewCell;
     End;
-
-    If Length(Cell) > 0 Then
-      result[i] := Cell
-    Else
-      result[i] := Nil; // Error, could not find a cell !
+    result[i] := Cell; // Nil = Error, could not find a cell !
   End;
 End;
 
@@ -4082,6 +3943,10 @@ Begin
 End;
 
 Function IntersectOOBB(Const A, B, C, D, AA, BB, CC, DD: TVector2): Boolean;
+Var
+  r1, r2: Array[0..3] Of TVector2;
+  P: TVector2;
+  i, j: Integer;
 Begin
   result := PointInOOBB(a, aa, bb, cc, dd) Or
     PointInOOBB(b, aa, bb, cc, dd) Or
@@ -4091,6 +3956,25 @@ Begin
     PointInOOBB(BB, a, b, c, d) Or
     PointInOOBB(CC, a, b, c, d) Or
     PointInOOBB(DD, a, b, c, d);
+  If result Then exit;
+  // Liegen die Rechtecke wie ein Kreuz übereinander, dann ist keine Ecke im
+  // jeweils anderen Rechteck, aber die Kanten schneiden sich
+  r1[0] := a;
+  r1[1] := b;
+  r1[2] := c;
+  r1[3] := d;
+  r2[0] := aa;
+  r2[1] := bb;
+  r2[2] := cc;
+  r2[3] := dd;
+  For i := 0 To 3 Do Begin
+    For j := 0 To 3 Do Begin
+      If IntersectLine_segments(r1[i], r1[(i + 1) Mod 4], r2[j], r2[(j + 1) Mod 4], P) Then Begin
+        result := true;
+        exit;
+      End;
+    End;
+  End;
 End;
 
 Function InertialTensor(v: TVector3; m: TBaseType): TMatrix3x3;
@@ -4203,12 +4087,7 @@ Var
   lp: TVector2;
 Begin
   lp := CalculateOrthoganlProjection(s, s + r, p);
-  If Equal(lp, s) Then Begin
-    result := 0;
-  End
-  Else Begin
-    result := LenV2(lp - p);
-  End;
+  result := LenV2(lp - p);
 End;
 
 Function Print(Const V: Tvector2): String;

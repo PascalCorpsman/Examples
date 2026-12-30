@@ -18,6 +18,15 @@ Type
   published
     Procedure RectIsInRect;
     Procedure RectIsNotInRect;
+    Procedure OOBBIntersection;
+    Procedure Mod2ResultRange;
+    Procedure RandomRangeUsesFullRange;
+    Procedure PointLineDistance;
+    Procedure ConvexPolygon;
+    Procedure ConvexHullWithPointsOnALine;
+    Procedure DelaunayFirstPointOnTop;
+    Procedure DelaunayGrid;
+    Procedure VoronoiGrid;
   End;
 
   { TVector2Tests }
@@ -84,6 +93,7 @@ Type
   protected
     //Procedure SetUp; override;
     //Procedure TearDown; override;
+    Procedure LoadInvalidStreamThatRaisesAnException;
   published
     Procedure InitEmpty;
     Procedure InitByElements;
@@ -91,6 +101,8 @@ Type
     Procedure MarixMultiplication;
     Procedure OperatorEqual;
     Procedure LoadFromSaveToStream;
+    Procedure LoadFromInvalidStream;
+    Procedure DeterminantNxN;
   End;
 
 Implementation
@@ -192,6 +204,140 @@ Begin
   AssertFalse(RectIntersectRect(TL1, BR1, TL2, BR2));
   BR2 := v2(2.5, -1.5);
   AssertFalse(RectIntersectRect(TL1, BR1, TL2, BR2));
+End;
+
+Procedure TGeneralTests.OOBBIntersection;
+Begin
+  // Wie ein Kreuz, keine Ecke liegt im anderen Rechteck
+  AssertTrue(IntersectOOBB(
+    v2(-5, -1), v2(5, -1), v2(5, 1), v2(-5, 1),
+    v2(-1, -5), v2(1, -5), v2(1, 5), v2(-1, 5)));
+  // Ecke im anderen Rechteck
+  AssertTrue(IntersectOOBB(
+    v2(0, 0), v2(2, 0), v2(2, 2), v2(0, 2),
+    v2(1, 1), v2(3, 1), v2(3, 3), v2(1, 3)));
+  // Nebeneinander
+  AssertFalse(IntersectOOBB(
+    v2(0, 0), v2(2, 0), v2(2, 2), v2(0, 2),
+    v2(3, 0), v2(5, 0), v2(5, 2), v2(3, 2)));
+End;
+
+Procedure TGeneralTests.Mod2ResultRange;
+Var
+  a, b: Integer;
+Begin
+  For b := 1 To 7 Do Begin
+    For a := -20 To 20 Do Begin
+      AssertEquals(format('Mod2(%d, %d)', [a, b]), (a + 20 * b) Mod b, Mod2(a, b));
+    End;
+  End;
+End;
+
+Procedure TGeneralTests.RandomRangeUsesFullRange;
+Var
+  i: Integer;
+  s, mi, ma: Single;
+Begin
+  mi := 100;
+  ma := -100;
+  For i := 0 To 10000 Do Begin
+    s := RandomRange(Single(2), Single(10));
+    If s < mi Then mi := s;
+    If s > ma Then ma := s;
+  End;
+  AssertTrue(format('got: %.2f .. %.2f', [mi, ma]), (mi >= 2) And (mi < 2.5) And (ma > 9.5) And (ma <= 10));
+End;
+
+Procedure TGeneralTests.PointLineDistance;
+Begin
+  AssertEquals(5, CalculatePointLineDistance(v2(1, 0), v2(1, 0), v2(3, 5)), Epsilon);
+  // Der Lotfußpunkt ist genau der Aufpunkt der Geraden
+  AssertEquals(5, CalculatePointLineDistance(v2(1, 0), v2(1, 0), v2(1, 5)), Epsilon);
+End;
+
+Procedure TGeneralTests.ConvexPolygon;
+Var
+  p: TVector2Array;
+Begin
+  p := Nil;
+  setlength(p, 4);
+  p[0] := v2(6, 9);
+  p[1] := v2(11, 11); // liegt auf der Kante p[0] -> p[2]
+  p[2] := v2(16, 13);
+  p[3] := v2(13, 14);
+  AssertTrue(PointArrIsConvexPolygon(p));
+  p[1] := v2(11, 11.5);
+  AssertFalse(PointArrIsConvexPolygon(p));
+End;
+
+Procedure TGeneralTests.ConvexHullWithPointsOnALine;
+Var
+  p, h: TVector2Array;
+  i: Integer;
+Begin
+  p := Nil;
+  setlength(p, 5);
+  For i := 0 To high(p) Do
+    p[i] := v2(i, 2 * i);
+  h := PointsToConvexHull(p);
+  AssertEquals(2, length(h));
+  AssertTrue(h[0].Equal(p[0]));
+  AssertTrue(h[1].Equal(p[4]));
+End;
+
+Procedure TGeneralTests.DelaunayFirstPointOnTop;
+Var
+  p: TVector2Array;
+  t: TTriangleArray;
+Begin
+  // Mit dem höchsten Punkt zuerst war das äußere Dreieck zu klein
+  p := Nil;
+  setlength(p, 4);
+  p[0] := v2(0, 100);
+  p[1] := v2(1, -100);
+  p[2] := v2(-1, -100);
+  p[3] := v2(0, -50);
+  t := PointsToDelaunayTriangleList(p);
+  AssertEquals(3, length(t));
+End;
+
+Procedure TGeneralTests.DelaunayGrid;
+Var
+  p: TVector2Array;
+  t: TTriangleArray;
+  i: Integer;
+  a: Single;
+Begin
+  // 11 x 11 Punkte = 100 Quadrate = 200 Dreiecke
+  p := Nil;
+  setlength(p, 121);
+  For i := 0 To high(p) Do
+    p[i] := v2((i Mod 11) * 10, (i Div 11) * 10);
+  t := PointsToDelaunayTriangleList(p);
+  AssertEquals(200, length(t));
+  a := 0;
+  For i := 0 To high(t) Do
+    a := a + abs(CalculateTriangleArea(p[t[i].a], p[t[i].b], p[t[i].c]));
+  AssertEquals(10000, a, 1);
+End;
+
+Procedure TGeneralTests.VoronoiGrid;
+Var
+  p: TVector2Array;
+  v: TVoronoi;
+  i: Integer;
+Begin
+  // 3 x 3 Punkte => jede Zelle ist ein 10 x 10 Quadrat
+  p := Nil;
+  setlength(p, 9);
+  For i := 0 To high(p) Do
+    p[i] := v2((i Mod 3) * 10 + 5, (i Div 3) * 10 + 5);
+  v := PointsToVoronoiPolygons(p, v2(0, 30), v2(30, 0));
+  AssertEquals(9, length(v));
+  For i := 0 To high(v) Do Begin
+    AssertEquals('Cell ' + inttostr(i), 100, CalculatePolygonArea(v[i]), 0.1);
+    AssertTrue('Cell ' + inttostr(i), PointInPolygon(p[i], v[i]));
+  End;
 End;
 
 { TVector2Tests }
@@ -636,6 +782,45 @@ Begin
   AssertTrue(Print(a) + ' = ' + Print(b), Equal(a, b));
   AssertTrue(m.position = m.size);
   m.free;
+End;
+
+Procedure TMatrixNxMTests.LoadInvalidStreamThatRaisesAnException;
+Var
+  m: TMemoryStream;
+  d: UInt32;
+Begin
+  m := TMemoryStream.Create;
+  Try
+    // Dimension viel größer als die Daten
+    d := High(UInt32);
+    m.Write(d, sizeof(d));
+    m.Write(d, sizeof(d));
+    m.Position := 0;
+    LoadMNxMFromStream(m);
+  Finally
+    m.free;
+  End;
+End;
+
+Procedure TMatrixNxMTests.LoadFromInvalidStream;
+Begin
+  AssertException(EReadError, @LoadInvalidStreamThatRaisesAnException, '');
+End;
+
+Procedure TMatrixNxMTests.DeterminantNxN;
+Var
+  a, b: TMatrixNxM;
+Begin
+  // Eine Vertauschung => -1
+  a := MNxM(2, [0, 1, 1, 0]);
+  AssertEquals(-1, Determinant(a), Epsilon);
+  // In der 1. Spalte steht nur in der letzten Zeile keine 0
+  a := MNxM(3, [0, 1, 0, 0, 0, 1, 1, 0, 0]);
+  AssertEquals(1, Determinant(a), Epsilon);
+  a := MNxM(3, [2, 1, 3, 0, -1, 4, 1, 2, 5]);
+  b := MNxM(3, [2, 1, 3, 0, -1, 4, 1, 2, 5]);
+  AssertEquals(-19, Determinant(a), Epsilon);
+  AssertTrue('Determinant changed the matrix', Equal(a, b));
 End;
 
 Initialization
