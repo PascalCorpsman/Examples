@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uFifo.pas                                                     23.09.2005   *)
 (*                                                                            *)
-(* Version     : 0.05                                                         *)
+(* Version     : 0.06                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -29,6 +29,7 @@
 (*               0.03 - property count                                        *)
 (*               0.04 - TFifo thread Safe gemacht                             *)
 (*               0.05 - TBufferedFifo.BufferSize                              *)
+(*               0.06 - TFifo.Top was not thread safe                         *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -223,13 +224,18 @@ End;
 
 Function TFifo.Top: T;
 Begin
-  If assigned(Front) Then Begin
-    // Rückgabe des Wertes
-    result := Front^.Value;
-  End
-  Else Begin
-    // wird von einer Leeren Schlange Gepoppt dann Exception
-    Raise FifoException.create('Error queue empty');
+  cs.Acquire;
+  Try
+    If assigned(Front) Then Begin
+      // Rückgabe des Wertes
+      result := Front^.Value;
+    End
+    Else Begin
+      // wird von einer Leeren Schlange Gepoppt dann Exception
+      Raise FifoException.create('Error queue empty');
+    End;
+  Finally
+    cs.Release;
   End;
 End;
 
