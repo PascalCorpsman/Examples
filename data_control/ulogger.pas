@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ulogger.pas                                                     06.11.2015 *)
 (*                                                                            *)
-(* Version     : 0.08                                                         *)
+(* Version     : 0.09                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -36,6 +36,9 @@
 (*               0.06 - laderoutine für Logfiles                              *)
 (*               0.07 - New Property OnDoLog                                  *)
 (*               0.08 - Rework Stack ckecks                                   *)
+(*               0.09 - FIX: AV in LoadLogFile if the file does not exist,    *)
+(*                      or has short lines, range check error in LogUInt      *)
+(*                      and LogHex                                            *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -461,23 +464,21 @@ Var
   cnt, i: Integer;
 Begin
   result := Nil;
-  If FileExists(Filename) Then Begin
-    // Gepuffertes Laden des Logfiles, so kann das Logfile während des neu ladens weiter beschrieben werden.
-    s := GetTempFileName(GetTempDir(), '');
-    sl := TStringList.Create;
-    If copyFile(filename, s, false, false) Then Begin
-      sl.LoadFromFile(s);
-      If Not DeleteFile(s) Then Begin
+  If Not FileExists(Filename) Then Begin
+    Raise EFOpenError.Create('Error, file not found: ' + Filename);
+  End;
+  sl := TStringList.Create;
+  // Gepuffertes Laden des Logfiles, so kann das Logfile während des neu ladens weiter beschrieben werden.
+  s := GetTempFileName(GetTempDir(), '');
+  If copyFile(filename, s, false, false) Then Begin
+    sl.LoadFromFile(s);
+    If Not DeleteFile(s) Then Begin
 {$IFDEF USELCL}
-        showmessage('Error on deleting temporary file : ' + s);
+      showmessage('Error on deleting temporary file : ' + s);
 {$ELSE}
-        writeln('Error on deleting temporary file : ' + s);
+      writeln('Error on deleting temporary file : ' + s);
 {$ENDIF}
-      End;
     End;
-  End
-  Else Begin
-    sl.LoadFromFile(Filename);
   End;
   // Laden der Einträge
   setlength(result, sl.Count);
@@ -486,7 +487,7 @@ Begin
   While i < sl.count Do Begin
     s := sl[i];
     If trim(s) <> '' Then Begin
-      If s[26] = '|' Then Begin // Der Begin eines Einziligen Logs
+      If (length(s) >= 26) And (s[26] = '|') Then Begin // Der Begin eines Einziligen Logs
         result[cnt].TimeStamp := StrToDateTimeFormat(copy(s, 1, 19), Logger.fDateFormat);
         result[cnt].Loglevel := StrToLogLevel(copy(s, 21, 5));
         result[cnt].LogText := copy(s, 27, length(s));
@@ -736,7 +737,7 @@ End;
 Procedure TLogger.LogHex(Value: uInt32; Description: String;
   LogLevel_: TLogLevel);
 Begin
-  log(Description + format(' = %0.8X', [value]), LogLevel_);
+  log(Description + format(' = %0.8X', [Int64(value)]), LogLevel_);
 End;
 
 Function TLogger.LoggerLogs(Const LogLevel_: TLogLevel): Boolean;
@@ -809,7 +810,7 @@ End;
 Procedure TLogger.LogUInt(Value: uInt32; Description: String;
   LogLevel_: TLogLevel);
 Begin
-  log(Description + format(' = %u', [value]), LogLevel_);
+  log(Description + format(' = %u', [Int64(value)]), LogLevel_);
 End;
 
 Procedure TLogger.OpenLogFile;
