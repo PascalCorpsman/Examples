@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* Eventer                                                         09.05.2019 *)
 (*                                                                            *)
-(* Version     : 0.06                                                         *)
+(* Version     : 0.07                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -27,6 +27,9 @@
 (*               0.04 - MouseEnter / MouseLeave                               *)
 (*               0.05 - Owner property public                                 *)
 (*               0.06 - Click event only, if mouse down was also on element   *)
+(*               0.07 - FIX: Element got MouseMove events after the mouse     *)
+(*                      button was released outside of the element            *)
+(*                      FIX: Eventer can be freed in Key and MouseMove events *)
 (*                                                                            *)
 (* Known Bugs  : none                                                         *)
 (*                                                                            *)
@@ -291,6 +294,7 @@ Var
   ox, oy, i: Integer;
   p: Tpoint;
   handled: Boolean;
+  DownEventer: TEventerClass;
 Begin
   ox := x;
   oy := y;
@@ -326,8 +330,10 @@ Begin
       break; // Der Event wurde behandelt, also raus .. (aber kein Exit, damit das evtl MouseUp des DownEventer noch gesetzt werden kann !)
     End;
   End;
-  If assigned(fMouseDownEventer) And fMouseDownEventer.Visible And fMouseDownEventer.Enabled Then Begin
-    fMouseDownEventer.MouseUp(button, shift, x - fMouseDownEventer.Left, y - fMouseDownEventer.Top);
+  DownEventer := fMouseDownEventer;
+  fMouseDownEventer := Nil; // Die Taste ist wieder Oben, ab jetzt bekommt das Element keine MouseMove's von außerhalb mehr.
+  If assigned(DownEventer) And DownEventer.Visible And DownEventer.Enabled Then Begin
+    DownEventer.MouseUp(button, shift, x - DownEventer.Left, y - DownEventer.Top);
   End;
   If assigned(fOnMouseUpCapture) And (Not handled) Then Begin
     fOnMouseUpCapture(sender, button, shift, ox, oy);
@@ -404,12 +410,13 @@ Begin
   found := false;
   capfound := false;
   For i := 0 To high(fEventer) Do Begin
+    If i > high(fEventer) Then break; // Da im Event das Eventer element auch freigegeben werden darf, braucht es dieses if
     If PointInRect(point(x, y), fEventer[i].ClientRect) And fEventer[i].Visible And fEventer[i].fEnabled Then Begin
       If Not fEventer[i].FMouseHover Then fEventer[i].MouseEnter(fEventer[i]);
       fEventer[i].FMouseHover := true;
-      fEventer[i].MouseMove(Shift, x - fEventer[i].Left, y - fEventer[i].Top);
       found := true;
       If fEventer[i] = fMouseDownEventer Then capfound := true;
+      fEventer[i].MouseMove(Shift, x - fEventer[i].Left, y - fEventer[i].Top);
     End
     Else Begin
       If fEventer[i].FMouseHover Then fEventer[i].MouseLeave(fEventer[i]);
@@ -429,6 +436,7 @@ Var
   i: integer;
 Begin
   For i := 0 To high(fEventer) Do Begin
+    If i > high(fEventer) Then break; // Da im Event das Eventer element auch freigegeben werden darf, braucht es dieses if
     fEventer[i].KeyDown(sender, key, Shift);
   End;
 {$IFDEF KeyEvents}
@@ -443,6 +451,7 @@ Var
   i: integer;
 Begin
   For i := 0 To high(fEventer) Do Begin
+    If i > high(fEventer) Then break; // Da im Event das Eventer element auch freigegeben werden darf, braucht es dieses if
     fEventer[i].KeyPress(sender, key);
   End;
 {$IFDEF KeyEvents}
@@ -457,6 +466,7 @@ Var
   i: integer;
 Begin
   For i := 0 To high(fEventer) Do Begin
+    If i > high(fEventer) Then break; // Da im Event das Eventer element auch freigegeben werden darf, braucht es dieses if
     fEventer[i].KeyUp(sender, key, Shift);
   End;
 {$IFDEF KeyEvents}
@@ -541,7 +551,8 @@ End;
 
 Destructor TEventerClass.Destroy;
 Begin
-  EventerHandler.UnRegisterEventer(self);
+  If assigned(EventerHandler) Then // Nil, wenn das Programm bereits beendet wird
+    EventerHandler.UnRegisterEventer(self);
 End;
 
 Procedure TEventerClass.SetHeight(AValue: integer);
@@ -699,7 +710,7 @@ Initialization
   EventerHandler := TEventerHandler.Create;
 
 Finalization;
-  EventerHandler.free;
+  FreeAndNil(EventerHandler);
 
 End.
 
