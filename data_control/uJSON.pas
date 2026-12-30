@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uJSON.pas                                                       ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.17                                                         *)
+(* Version     : 0.18                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -53,6 +53,9 @@
 (*                      Preserve literal quotes when cloning array strings    *)
 (*                      Reject comments outside strings when disabled         *)
 (*                      Validate unquoted values and reject invalid strings   *)
+(*               0.18 = FIX: \" inside of strings destroyed the detection of  *)
+(*                           JSON5 comments                                   *)
+(*                      Limit the nesting depth to prevent stack overflows    *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uJSON;
@@ -292,9 +295,11 @@ Type
     faLine: Integer; // Der Versuch die Aktuelle Zeile bei Fehlermeldungen aus zu geben. Das Problem ist, dass Kommentare vorher gelöscht werden und damit stimmt die Zeilennummer dann nicht mehr :(
     fparsedata: String;
     fparsedataptr: integer;
+    fDepth: Integer; // Aktuelle Schachtelungstiefe
 
     Function NextToken(EatToken: Boolean): String;
     Procedure Eat(Token: String);
+    Procedure IncDepth;
     Function ReadUnicodeEscape(Var Index: Integer): UTF8String;
 
     Function ParseHelper(): TJSONObj;
@@ -323,6 +328,9 @@ Function StringToJSONObject(aJSONString: String; SupportJSON5Comments: Boolean =
 Implementation
 
 Uses sysutils, uncommenter;
+
+Const
+  MaxNestingDepth = 1000; // Maximale Schachtelungstiefe beim Parsen, verhindert einen Stack Overflow bei ungültigen Daten
 
 Procedure Nop;
 Begin
@@ -784,6 +792,14 @@ Begin
   End;
 End;
 
+Procedure TJSONParser.IncDepth;
+Begin
+  inc(fDepth);
+  If fDepth > MaxNestingDepth Then Begin
+    Raise Exception.Create('JSON is nested too deep [Line: ' + inttostr(faLine) + ']');
+  End;
+End;
+
 Function TJSONParser.ReadUnicodeEscape(Var Index: Integer): UTF8String;
 Var
   Units: UnicodeString;
@@ -972,6 +988,7 @@ Begin
       uc.AddRule('//', '', true);
       uc.AddRule('/*', '*/', False);
       uc.StringLiteral := '"';
+      uc.StringEscape := '\';
 {$IFDEF Windows}
       // Theoretisch könnte es sein das das Programm unter Windows läuft aber einen Linux CRT Bekommt,
       // Dann würde Lineweis nicht funktionieren, dafür bräuchte es dann ein Stringreplace .. das #10 in #13#10 umbaut
@@ -985,6 +1002,7 @@ Begin
   End;
   fparsedata := Data;
   fparsedataptr := 0;
+  fDepth := 0;
   Obj := ParseHelper();
   // Wenn nicht alles geparst wurde, dann schauen wir ob es sich nur noch um
   // Leerzeichen handelt die Fehlen oder ob echt Content fehlt.
@@ -1011,6 +1029,7 @@ Var
 Begin
   Obj := TJSONArray.Create;
   Try
+    IncDepth;
     Eat('[');
     ntoken := NextToken(false);
     While ((ntoken <> '') And (ntoken <> ']')) Do Begin
@@ -1032,6 +1051,7 @@ Begin
       End;
     End;
     Eat(']');
+    dec(fDepth);
   Except
     Obj.Free;
     Raise;
@@ -1104,6 +1124,7 @@ Var
 Begin
   Obj := TJSONNode.Create;
   Try
+    IncDepth;
     Eat('{');
     ntoken := NextToken(false);
     While (ntoken <> '') And (ntoken <> '}') Do Begin
@@ -1135,6 +1156,7 @@ Begin
       End;
     End;
     Eat('}');
+    dec(fDepth);
   Except
     Obj.Free;
     Raise;
