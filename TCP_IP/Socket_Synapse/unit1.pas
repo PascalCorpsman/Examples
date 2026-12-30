@@ -210,6 +210,7 @@ Begin
   If CheckBox4.Checked Then Begin
     memo1.Lines.Add('Error:' + ErrorMsg);
   End;
+  If FIsServer And SynapseComponent1.Connected Then exit; // Der Fehler betrifft nur einen Clienten, der Server läuft weiter
   caption := 'not connected';
   Button1.Enabled := true;
   Button6.Enabled := true;
@@ -343,7 +344,7 @@ Begin
     End;
     If b Then ComboBox1.Items.Add(s);
     // Sendepuffer Erzeugen
-    setlength(a, length(s));
+    setlength(a, length(s) + 2); // + 2 wegen CheckBox5
     i := 1;
     j := 0;
     While i <= length(s) Do Begin
@@ -356,7 +357,7 @@ Begin
         Else Begin
           inc(i);
           t := '';
-          While s[i] <> ' ' Do Begin
+          While (i <= length(s)) And (s[i] <> ' ') Do Begin
             t := t + s[i];
             inc(i);
           End;
@@ -375,6 +376,11 @@ Begin
         inc(i);
         inc(j);
       End;
+    End;
+    If CheckBox5.Checked Then Begin // Add CR + LF
+      a[j] := 13;
+      a[j + 1] := 10;
+      inc(j, 2);
     End;
     If j > 0 Then Begin
       If FIsServer Then Begin
