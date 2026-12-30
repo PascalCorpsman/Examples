@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uDomXML                                                         07.10.2016 *)
 (*                                                                            *)
-(* Version     : 0.10                                                         *)
+(* Version     : 0.12                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -33,6 +33,14 @@
 (*               0.08 - Erste implementierung zu "escaping"                   *)
 (*               0.09 - generisches AddChild für TDomnode                     *)
 (*               0.10 - FIX scan for invalid characters in Attributes         *)
+(*               0.11 - FIX > ' tab and linebreaks in Attributes have been    *)
+(*                          destroyed by loading and saving                   *)
+(*               0.12 - FIX &amp; &quot; &apos; and &#..; in node values      *)
+(*                          have not been decoded                             *)
+(*                      FIX Attributes in '' and spaces around the =          *)
+(*                      FIX ExpandEmptyNodes destroyed the <?xml ?> tag       *)
+(*                      FIX Range check error on error messages               *)
+(*                      Limit nesting depth                                   *)
 (*                                                                            *)
 (* Known Bugs  : -Unsinnige Fehlermeldung wenn gar keine gültige xml Datei    *)
 (*                geparst werden soll.                                        *)
@@ -107,6 +115,7 @@ Type
   TDOMXML = Class
   private
     fLastError: String;
+    fDepth: Integer; // Aktuelle Schachtelungstiefe beim Parsen
     Function GetLastError: String;
     Function ParseNode(Var index: Integer; Buffer: String): TDomNode; // Extrahiert aus Buffer einen TDomNode (sammt aller Unternodes)
     Procedure ParseFromString(Buffer: String);
@@ -139,7 +148,10 @@ Type
 
 Implementation
 
-Uses SysUtils, LazFileUtils;
+Uses SysUtils, LazFileUtils, LazUTF8, math;
+
+Const
+  MaxNestingDepth = 1000; // Verhindert einen Stack Overflow bei ungültigen Dateien
 
 (*
  * Konvertiert einen String in einen String der in einer XML-Datei stehen darf
@@ -157,19 +169,49 @@ Begin
 End;
 
 (*
- * Umkehrfunktion zu StringToXMLString
+ * Umkehrfunktion zu StringToXMLString und StringToXMLAttributeString, wandelt
+ * &amp; &lt; &gt; &quot; &apos; &#Dezimal; &#xHex; um, alles andere bleibt erhalten
  *)
 
 Function XMLStringToString(Value: String): String;
+Var
+  Start, aPos, Ende, CodePoint: Integer;
+  Entity, Decoded: String;
 Begin
-  result := value;
-  result := StringReplace(result, '&#34;', '"', [rfReplaceAll]);
-  result := StringReplace(result, '&#39;', '''', [rfReplaceAll]);
-  result := StringReplace(result, '&gt;', '>', [rfReplaceAll]);
-  result := StringReplace(result, '&#62;', '>', [rfReplaceAll]);
-  result := StringReplace(result, '&lt;', '<', [rfReplaceAll]);
-  result := StringReplace(result, '&#60;', '<', [rfReplaceAll]);
-  result := StringReplace(result, '&#38;', '&', [rfReplaceAll]);
+  result := '';
+  Start := 1; // Ab hier ist Value noch nicht übernommen
+  aPos := pos('&', Value);
+  While aPos <> 0 Do Begin
+    Ende := pos(';', Value, aPos);
+    If Ende = 0 Then break;
+    Decoded := '';
+    If Ende - aPos <= 10 Then Begin
+      Entity := lowercase(copy(Value, aPos + 1, Ende - aPos - 1));
+      Case Entity Of
+        'amp': Decoded := '&';
+        'lt': Decoded := '<';
+        'gt': Decoded := '>';
+        'quot': Decoded := '"';
+        'apos': Decoded := '''';
+      Else
+        If copy(Entity, 1, 1) = '#' Then Begin
+          If copy(Entity, 2, 1) = 'x' Then
+            CodePoint := StrToIntDef('$' + copy(Entity, 3, length(Entity)), 0)
+          Else
+            CodePoint := StrToIntDef(copy(Entity, 2, length(Entity)), 0);
+          If (CodePoint > 0) And (CodePoint <= $10FFFF) Then
+            Decoded := UnicodeToUTF8(CodePoint);
+        End;
+      End;
+    End;
+    If Decoded <> '' Then Begin
+      result := result + copy(Value, Start, aPos - Start) + Decoded;
+      Start := Ende + 1;
+      aPos := Ende;
+    End;
+    aPos := pos('&', Value, aPos + 1);
+  End;
+  result := result + copy(Value, Start, length(Value));
 End;
 
 (*
@@ -182,19 +224,11 @@ Begin
   result := value;
   result := StringReplace(result, '&', '&amp;', [rfReplaceAll]);
   result := StringReplace(result, '<', '&lt;', [rfReplaceAll]);
+  result := StringReplace(result, '>', '&gt;', [rfReplaceAll]);
   result := StringReplace(result, '"', '&quot;', [rfReplaceAll]);
-End;
-
-(*
- * Umkehrfunktion zu StringToXMLAttributeString
- *)
-
-Function XMLAttributeStringToString(Value: String): String;
-Begin
-  result := value;
-  result := StringReplace(result, '&quot;', '"', [rfReplaceAll, rfIgnoreCase]);
-  result := StringReplace(result, '&lt;', '<', [rfReplaceAll, rfIgnoreCase]);
-  result := StringReplace(result, '&amp;', '&', [rfReplaceAll, rfIgnoreCase]);
+  result := StringReplace(result, #9, '&#x9;', [rfReplaceAll]);
+  result := StringReplace(result, #10, '&#xA;', [rfReplaceAll]);
+  result := StringReplace(result, #13, '&#xD;', [rfReplaceAll]);
 End;
 
 { TDOMXML }
@@ -262,6 +296,7 @@ Begin
   Clear;
   // Parsen
   i := 1;
+  fDepth := 0;
   Try
     n := ParseNode(i, Buffer);
     While assigned(n) Do Begin
@@ -273,7 +308,7 @@ Begin
   Except
     On av: Exception Do Begin
       l := 1; // Der Versuch ungefähr die Zeile in der der Fehler auftrat zu bestimmen
-      For j := 1 To i Do Begin
+      For j := 1 To Min(i, length(buffer)) Do Begin
         If buffer[j] = #10 Then Begin
           inc(l);
         End;
@@ -312,7 +347,8 @@ Type
 
 Var
   state: TState;
-  inString: Boolean;
+  StringChar: Char; // Das Zeichen " oder ', welches den Attributwert umschließt, #0 = außerhalb
+  hasValue: Boolean; // True, wenn vom Attributwert schon etwas gelesen wurde
   oindex: Integer;
   an, t: String;
   tmpNode: TDomNode;
@@ -320,7 +356,8 @@ Var
 Begin
   result := Nil;
   state := SearchtLT;
-  inString := false;
+  StringChar := #0;
+  hasValue := false;
   isProcessingNode := false;
   // TODO: Dieser Code hat jede Menge Lookaheads drin, aber keine Prüfung ob der Speicher auch gültig ist!!
   While Index < length(Buffer) Do Begin
@@ -413,6 +450,7 @@ Begin
           If (Buffer[Index] = '=') Then Begin // Diese Implementierung akzeptiert ein Attribut "Teil1 Teil2", dies ist eigentlich nicht erlaubt, da Attributnamen keine Leerzeichen beinhalten dürfen
             an := trim(t); // Abschneiden führender und Nachgestellter Leerzeichen
             state := ReadValueAttr;
+            hasValue := false;
             t := '';
           End
           Else Begin
@@ -435,10 +473,13 @@ Begin
           End;
         End;
       ReadValueAttr: Begin // Lesen Attribut Wert
-          If (Not inString) And ((ord(Buffer[Index]) <= 32) Or (Buffer[Index] = '>') Or (Buffer[Index] = '/') Or (isProcessingNode And (Buffer[Index] = '?'))) Then Begin
+          If (Not hasValue) And (ord(Buffer[Index]) <= 32) Then Begin
+            // Leerzeichen zwischen = und dem Wert
+          End
+          Else If (StringChar = #0) And ((ord(Buffer[Index]) <= 32) Or (Buffer[Index] = '>') Or (Buffer[Index] = '/') Or (isProcessingNode And (Buffer[Index] = '?'))) Then Begin
             setlength(result.fAttributes, High(result.fAttributes) + 2);
             result.fAttributes[High(result.fAttributes)].AttributeName := an;
-            result.fAttributes[High(result.fAttributes)].AttributeValue := XMLAttributeStringToString(t);
+            result.fAttributes[High(result.fAttributes)].AttributeValue := XMLStringToString(t);
             t := '';
             If (ord(Buffer[Index]) <= 32) Then Begin // Es folgt ein weiteres Attribut
               state := ReadNameAttr;
@@ -461,9 +502,12 @@ Begin
             End;
           End
           Else Begin
-            If Buffer[Index] = '"' Then Begin
-              // zwei "" hintereinanter
-              inString := Not inString;
+            hasValue := true;
+            If (StringChar = #0) And ((Buffer[Index] = '"') Or (Buffer[Index] = '''')) Then Begin
+              StringChar := Buffer[Index];
+            End
+            Else If (StringChar <> #0) And (Buffer[Index] = StringChar) Then Begin
+              StringChar := #0;
             End
             Else Begin
               t := t + Buffer[Index];
@@ -474,7 +518,10 @@ Begin
           Repeat
             oindex := Index;
             Try
+              inc(fDepth);
+              If fDepth > MaxNestingDepth Then Raise Exception.Create('Invalid xml-file, nested too deep.');
               tmpNode := ParseNode(Index, Buffer);
+              dec(fDepth);
             Except
               // Die node konnte nicht geparst werden, also geben wir alles Frei und reichen die Exception weiter hoch.
               result.Free;
@@ -569,7 +616,7 @@ Begin
   End;
   // Ein Node mit nur Attributen
   If (High(Node.fNodes) = -1) And (trim(Node.NodeValue) = '') Then Begin
-    If ExpandEmptyNodes Then Begin
+    If ExpandEmptyNodes And Not (Node Is TDeclaraionDomNode) Then Begin
       s := s + '>';
       List.Add(dp + s);
       s := '</' + Node.NodeName + '>';
