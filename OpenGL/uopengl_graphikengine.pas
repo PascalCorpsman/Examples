@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uOpenGLGraphikEngine.pas                                        ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.17                                                         *)
+(* Version     : 0.18                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -49,6 +49,13 @@
 (*               0.16 - Cleanup Interfaces correct rotation on all functions  *)
 (*               0.17 - ADD LoadRGBAGraphikItem, new FindItem                 *)
 (*                      Speedup: PNGs ohne TBitmap laden (LoadPNGAsRGBA)      *)
+(*               0.18 - FIX: RenderTiledQuad without smClamp                  *)
+(*                      FIX: wrong textures if a name is part of an other name*)
+(*                      FIX: LoadAlphaGraphikItem(Graphik, AlphaMask) cache   *)
+(*                      FIX: LoadAlphaValueGraphik did not set the image sizes*)
+(*                      FIX: free color shader in FinalizeShaderSystem        *)
+(*                      Stretching adapted to ugraphics 0.18                  *)
+(*                      ADD: RenderQuad with TexRect (shader mode)            *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uopengl_graphikengine;
@@ -268,7 +275,7 @@ Procedure SetShaderColorub(r, g, b: Byte; a: Byte = 255);
 
 (*
  * Setzt den Alpha-Schwellwert für den Texture-Shader.
- * Pixel mit Alpha < Threshold werden verworfen (discard).
+ * Pixel mit Alpha >= Threshold werden verworfen (discard), Alpha ist invertiert: 1 = transparent.
  * Threshold = 0.0 deaktiviert den Alpha-Test (Core-Profile-Ersatz für GL_ALPHA_TEST).
  *)
 Procedure SetShaderAlphaThreshold(Threshold: Single);
@@ -302,6 +309,7 @@ Procedure RenderAlphaTiledQuad(Left, Top, Depth: Single; Index, TilesPerRow, Til
 // Functions that make custom "scalings" possible
 Procedure RenderQuad(Left, Top, Depth: Single; RenderWidth, RenderHeight: Single; Image: TGraphikItem); overload;
 Procedure RenderAlphaQuad(Left, Top, Depth: Single; RenderWidth, RenderHeight: Single; Image: TGraphikItem); overload;
+Procedure RenderQuad(Left, Top, Depth: Single; RenderWidth, RenderHeight: Single; Const TexRect: TFRect; Image: TGraphikItem); overload; // TexRect = Ausschnitt der Textur (0..1)
 
 Procedure RenderQuad(Center: TVector2; Depth, RenderWidth, RenderHeight, Angle: Single; Image: TGraphikItem); overload;
 Procedure RenderAlphaQuad(Center: TVector2; Depth, RenderWidth, RenderHeight, Angle: Single; Image: TGraphikItem); overload;
@@ -412,9 +420,10 @@ Function NearestSourceIndex(i, DestSize, SourceSize: Integer): Integer;
 Var
   u, x, f: Single;
 Begin
-  u := i / (DestSize - 1);
+  u := (i + 0.5) / DestSize;
   x := u * SourceSize;
-  result := trunc(x);
+  x := x - 0.5;
+  result := floor(x);
   f := x - result;
   If f > 0.5 Then inc(result);
   result := min(max(result, 0), SourceSize - 1);
@@ -805,8 +814,8 @@ Begin
         th := h / Image.StretchedHeight;
       End;
     smNone, smStretch, smStretchHard: Begin
-        tw := w;
-        th := h;
+        tw := 1 / TilesPerRow;
+        th := 1 / TilesPerCol;
       End;
   End;
   glBindTexture(gl_texture_2d, image.Image);
@@ -1011,6 +1020,14 @@ Begin
   If ShaderProgram <> 0 Then
     glDeleteProgram(ShaderProgram);
   ShaderProgram := 0;
+
+  If ColorShaderVAO <> 0 Then
+    glDeleteVertexArrays(1, @ColorShaderVAO);
+  ColorShaderVAO := 0;
+
+  If ColorShaderProgram <> 0 Then
+    glDeleteProgram(ColorShaderProgram);
+  ColorShaderProgram := 0;
 End;
 
 Procedure Go2d(Width, Height: Integer);
@@ -1343,8 +1360,8 @@ Begin
         th := h / Image.StretchedHeight;
       End;
     smNone, smStretch, smStretchHard: Begin
-        tw := w;
-        th := h;
+        tw := 1 / TilesPerRow;
+        th := 1 / TilesPerCol;
       End;
   End;
   glBindTexture(gl_texture_2d, image.Image);
@@ -1416,9 +1433,6 @@ End;
 Procedure RenderQuad(Left, Top, Depth: Single; RenderWidth, RenderHeight: Single; Image: TGraphikItem);
 Var
   tw, th: Single;
-  vertices: Array[0..15] Of GLfloat; // 4 vertices * (2 pos + 2 texcoord)
-  LocDepth: GLint;
-  CurrentProgram: GLint;
 Begin
   Case Image.Stretched Of
     smClamp: Begin
@@ -1430,30 +1444,38 @@ Begin
         th := 1;
       End;
   End;
+  RenderQuad(Left, Top, Depth, RenderWidth, RenderHeight, fRect(0, 0, tw, th), Image);
+End;
 
+Procedure RenderQuad(Left, Top, Depth: Single; RenderWidth, RenderHeight: Single; Const TexRect: TFRect; Image: TGraphikItem);
+Var
+  vertices: Array[0..15] Of GLfloat; // 4 vertices * (2 pos + 2 texcoord)
+  LocDepth: GLint;
+  CurrentProgram: GLint;
+Begin
   // Vertex 0: bottom-left
   vertices[0] := left;
   vertices[1] := top + RenderHeight;
-  vertices[2] := 0;
-  vertices[3] := th;
+  vertices[2] := TexRect.Left;
+  vertices[3] := TexRect.Bottom;
 
   // Vertex 1: bottom-right
   vertices[4] := left + RenderWidth;
   vertices[5] := top + RenderHeight;
-  vertices[6] := tw;
-  vertices[7] := th;
+  vertices[6] := TexRect.Right;
+  vertices[7] := TexRect.Bottom;
 
   // Vertex 2: top-right
   vertices[8] := left + RenderWidth;
   vertices[9] := top;
-  vertices[10] := tw;
-  vertices[11] := 0;
+  vertices[10] := TexRect.Right;
+  vertices[11] := TexRect.Top;
 
   // Vertex 3: top-left
   vertices[12] := left;
   vertices[13] := top;
-  vertices[14] := 0;
-  vertices[15] := 0;
+  vertices[14] := TexRect.Left;
+  vertices[15] := TexRect.Top;
 
   glBindTexture(GL_TEXTURE_2D, image.Image);
   glBindVertexArray(ShaderVAO);
@@ -2271,7 +2293,7 @@ Var
   jp: TJPEGImage;
   IntfImg1: TLazIntfImage;
   CurColor: TFPColor;
-  c, j, i: Integer;
+  ow, oh, c, j, i: Integer;
   bool: {$IFDEF USE_GL}Byte{$ELSE}Boolean{$ENDIF};
 Begin
   (*
@@ -2330,12 +2352,14 @@ Begin
       opengldata := Nil;
       setlength(opengldata, b.width * b.height);
       c := 0;
+      ow := b.width;
+      oh := b.height;
       For j := 0 To b.height - 1 Do Begin
         For i := 0 To b.width - 1 Do Begin
           CurColor := IntfImg1.Colors[i, j];
-          OpenGLData[c, 0] := CurColor.Red;
-          OpenGLData[c, 1] := CurColor.green;
-          OpenGLData[c, 2] := CurColor.blue;
+          OpenGLData[c, 0] := CurColor.Red Shr 8;
+          OpenGLData[c, 1] := CurColor.green Shr 8;
+          OpenGLData[c, 2] := CurColor.blue Shr 8;
           OpenGLData[c, 3] := AlphaValue;
           inc(c);
         End;
@@ -2362,7 +2386,11 @@ Begin
       Fimages[high(Fimages)].Image := Result;
       Fimages[high(Fimages)].Name := data;
       Fimages[high(Fimages)].IsAlphaImage := true;
-      // TODO: Hier fehlen einige felder ..
+      Fimages[high(Fimages)].Stretched := smNone; // Der Stretch Teil fehlt ja oben
+      Fimages[high(Fimages)].OrigWidth := ow;
+      Fimages[high(Fimages)].OrigHeight := oh;
+      Fimages[high(Fimages)].StretchedWidth := ow;
+      Fimages[high(Fimages)].StretchedHeight := oh;
 {$IFDEF DEBUGGOUTPUT}
       writeln('TextureCount : ' + inttostr(high(Fimages) + 1));
 {$ENDIF}
@@ -2833,18 +2861,18 @@ Begin
                 tmp := Nil;
                 setlength(tmp, nw, nh);
                 For i := 0 To nw - 1 Do Begin
-                  u := i / (nw - 1);
-                  uu := u * b.Width;
-                  xi := trunc(uu);
+                  u := (i + 0.5) / nw;
+                  uu := u * b.Width - 0.5;
+                  xi := floor(uu);
                   fi := uu - xi;
                   For j := 0 To nh - 1 Do Begin
-                    v := j / (nh - 1);
-                    vv := v * b.Height;
-                    yi := trunc(vv);
+                    v := (j + 0.5) / nh;
+                    vv := v * b.Height - 0.5;
+                    yi := floor(vv);
                     fj := vv - yi;
-                    a0 := Round(AlphaMask[min(xi, high(AlphaMask)), min(yi, high(AlphaMask[0]))] * (1 - fj) +
-                      AlphaMask[min(xi, high(AlphaMask)), min(yi + 1, high(AlphaMask[0]))] * fj);
-                    a1 := Round(AlphaMask[min(xi + 1, high(AlphaMask)), min(yi, high(AlphaMask[0]))] * (1 - fj) +
+                    a0 := Round(AlphaMask[max(xi, 0), max(yi, 0)] * (1 - fj) +
+                      AlphaMask[max(xi, 0), min(yi + 1, high(AlphaMask[0]))] * fj);
+                    a1 := Round(AlphaMask[min(xi + 1, high(AlphaMask)), max(yi, 0)] * (1 - fj) +
                       AlphaMask[min(xi + 1, high(AlphaMask)), min(yi + 1, high(AlphaMask[0]))] * fj);
                     tmp[i, j] := Round(a0 * (1 - fi) + a1 * fi);
                   End;
@@ -2855,34 +2883,10 @@ Begin
               Else Begin
                 tmp := Nil;
                 setlength(tmp, nw, nh);
-                // Die Formeln sehen heftig aus, aber sind genau dass was raus
-                // Kommt wenn man die ugraphic.pas variante "auspackt"
                 For i := 0 To nw - 1 Do Begin
-                  u := i / (nw - 1);
-                  uu := u * b.Width;
-                  xi := trunc(uu);
-                  fi := uu - xi;
+                  xi := NearestSourceIndex(i, nw, b.Width);
                   For j := 0 To nh - 1 Do Begin
-                    v := j / (nh - 1);
-                    vv := v * b.Height;
-                    yi := trunc(vv);
-                    fj := vv - yi;
-                    If fi <= 0.5 Then Begin
-                      If fj <= 0.5 Then Begin
-                        tmp[i, j] := AlphaMask[min(xi, high(AlphaMask)), min(yi, high(AlphaMask[0]))];
-                      End
-                      Else Begin
-                        tmp[i, j] := AlphaMask[min(xi, high(AlphaMask)), min(yi + 1, high(AlphaMask[0]))];
-                      End;
-                    End
-                    Else Begin
-                      If fj <= 0.5 Then Begin
-                        tmp[i, j] := AlphaMask[min(xi + 1, high(AlphaMask)), min(yi, high(AlphaMask[0]))];
-                      End
-                      Else Begin
-                        tmp[i, j] := AlphaMask[min(xi + 1, high(AlphaMask)), min(yi + 1, high(AlphaMask[0]))];
-                      End;
-                    End;
+                    tmp[i, j] := AlphaMask[xi, NearestSourceIndex(j, nh, b.Height)];
                   End;
                 End;
                 SetLength(AlphaMask, 0, 0);
@@ -3046,6 +3050,7 @@ Var
   bool: {$IFDEF USE_GL}Byte{$ELSE}Boolean{$ENDIF};
   b2: Tbitmap;
   ow, oh, nw, nh: integer;
+  Item: TGraphikItem;
 Begin
   (*
   Die Funktion tut in keinster weise was oben steht das sie tun würde
@@ -3054,9 +3059,8 @@ Begin
   *)
 {$WARNING not Implemented correctly}
   // Suchen falls die Graphik Schon mal geladen wurde
-  i := Find(Name, false);
-  If i <> 0 Then Begin
-    result := i;
+  If FindItem(Name, Item) Then Begin
+    result := Item.Image;
 {$IFDEF DEBUGGOUTPUT}
     writeln('TGraphikEngine.LoadAlphaGraphik(' + name + ')');
     writeln('OpenGL Buffer : ' + FileSizetoString(OpenGLBufCount));
@@ -3239,9 +3243,7 @@ Begin
   *)
 {$WARNING not Implemented correctly}
   // Suchen falls die Graphik Schon mal geladen wurde
-  i := Find(Graphik, false);
-  If i <> 0 Then Begin
-    result := FImages[i];
+  If FindItem(Graphik, result) Then Begin
 {$IFDEF DEBUGGOUTPUT}
     writeln('TGraphikEngine.LoadAlphaGraphik(' + Graphik + ')');
     writeln('OpenGL Buffer : ' + FileSizetoString(OpenGLBufCount));
@@ -3390,7 +3392,7 @@ Begin
     // Übernehmen in die Engine
     setlength(Fimages, high(Fimages) + 2);
     Fimages[high(Fimages)].Image := Result.Image;
-    Fimages[high(Fimages)].Name := graphik;
+    Fimages[high(Fimages)].Name := lowercase(graphik);
     Fimages[high(Fimages)].Stretched := stretch;
     Fimages[high(Fimages)].OrigWidth := ow;
     Fimages[high(Fimages)].OrigHeight := oh;
@@ -3421,11 +3423,11 @@ Var
   IntfImg1: TLazIntfImage;
   IntfImg2: TLazIntfImage;
   ImgHandle, ImgMaskHandle: HBitmap;
+  Item: TGraphikItem;
 Begin
   // Suchen falls die Graphik Schon mal geladen wurde
-  i := Find(Graphik, false);
-  If i <> 0 Then Begin
-    result := i;
+  If FindItem(Graphik, Item) Then Begin
+    result := Item.Image;
 {$IFDEF DEBUGGOUTPUT}
     writeln('TGraphikEngine.LoadAlphaGraphik(' + Graphik + ')');
     writeln('OpenGL Buffer : ' + FileSizetoString(OpenGLBufCount));
@@ -3513,12 +3515,15 @@ Begin
 End;
 
 Procedure TOpenGL_GraphikEngine.AddGraphik(Const Value: TGraphikItem);
+Var
+  Item: TGraphikItem;
 Begin
-  If (Value.Name = '') Or (FindItem(value.Name, false).image <> 0) Then Begin
+  If (Value.Name = '') Or FindItem(Value.Name, Item) Then Begin
     Raise exception.create('Graphik with name: ' + Value.Name + ' already exists.');
   End;
   setlength(FImages, high(FImages) + 2);
   FImages[high(FImages)] := Value;
+  FImages[high(FImages)].Name := lowercase(Value.Name);
 End;
 
 Var
