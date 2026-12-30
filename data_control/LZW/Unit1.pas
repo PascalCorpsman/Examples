@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* Lempel-Ziv-Welch Demo                                          28.03.2009  *)
 (*                                                                            *)
-(* Version     : 0.03                                                         *)
+(* Version     : 0.04                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -25,6 +25,8 @@
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Rework code internals, and Update help                *)
 (*               0.03 - replace messagebox by label                           *)
+(*               0.04 - Fix Division by zero on small files                   *)
+(*                      Fix Memleaks, Byte/sec, check damaged files           *)
 (*                                                                            *)
 (******************************************************************************)
 Unit Unit1;
@@ -94,6 +96,9 @@ Begin
   i := 0; // Prevent Compiler Warning
   b := 0; // Prevent Compiler Warning
   stream.read(i, sizeof(i));
+  If (i < 1) Or (i > stream.size - stream.position) Then Begin
+    Raise Exception.Create('Error, invalid file format.');
+  End;
   setlength(result, i);
   For i := 1 To length(result) Do Begin
     stream.read(b, sizeof(b));
@@ -108,7 +113,7 @@ End;
 
 Procedure TForm1.FormCreate(Sender: TObject);
 Begin
-  caption := 'LZW ver. 0.03 by Corpsman';
+  caption := 'LZW ver. 0.04 by Corpsman';
   lzw := TLZW.create;
   OpenDialog1.initialdir := ExtractFilePath(paramstr(0));
   saveDialog1.initialdir := ExtractFilePath(paramstr(0));
@@ -145,35 +150,46 @@ Begin
     If Savedialog1.execute Then Begin
       button1.enabled := false;
       saveDialog1.initialdir := ExtractFilePath(savedialog1.filename);
-      f1 := TFileStream.create(Opendialog1.Filename, fmopenread);
       m1 := TMemoryStream.create;
-      m1.CopyFrom(f1, f1.size);
-{$IFDEF EXACKTINFO}
-      SizeBefore := f1.size;
-{$ENDIF EXACKTINFO}
-      m1.position := 0;
-      f1.free;
       m2 := TMemoryStream.create;
-      WriteString(m2, ExtractFileName(Opendialog1.Filename));
-      d := GetTickCount;
-      lzw.Compress(m1, m2);
-      d2 := GetTickCount;
+      Try
+        f1 := TFileStream.create(Opendialog1.Filename, fmopenread);
+        Try
+          m1.CopyFrom(f1, f1.size);
+        Finally
+          f1.free;
+        End;
 {$IFDEF EXACKTINFO}
-      SizeAfter := m2.Size;
+        SizeBefore := m1.size;
 {$ENDIF EXACKTINFO}
-      f2 := TFileStream.create(savedialog1.filename, fmcreate Or fmopenwrite);
-      m2.position := 0;
-      f2.CopyFrom(m2, m2.size);
-      m2.free;
-      f2.free;
-      label1.caption :=
-        'Time :' + FloattostrF((d2 - d) / 1000, FFFixed, 7, 3)
+        m1.position := 0;
+        WriteString(m2, ExtractFileName(Opendialog1.Filename));
+        d := GetTickCount;
+        lzw.Compress(m1, m2);
+        d2 := GetTickCount;
+        If d2 = d Then d2 := d + 1; // Kleine Dateien sind schneller als die Auflösung von GetTickCount
 {$IFDEF EXACKTINFO}
-      + LineEnding + 'Compression Rate :' + FloattostrF((SizeBefore / SizeAfter) * 100, FFFixed, 7, 2) + '%' + LineEnding +
-        'Byte/sec :' + floattostrf(SizeBefore / (d2 - d), fffixed, 7, 3)
+        SizeAfter := m2.Size;
 {$ENDIF EXACKTINFO}
-      ;
-      button1.enabled := True;
+        f2 := TFileStream.create(savedialog1.filename, fmcreate Or fmopenwrite);
+        Try
+          m2.position := 0;
+          f2.CopyFrom(m2, m2.size);
+        Finally
+          f2.free;
+        End;
+        label1.caption :=
+          'Time :' + FloattostrF((d2 - d) / 1000, FFFixed, 7, 3)
+{$IFDEF EXACKTINFO}
+        + LineEnding + 'Compression Rate :' + FloattostrF((SizeBefore / SizeAfter) * 100, FFFixed, 7, 2) + '%' + LineEnding +
+          'Byte/sec :' + floattostrf(SizeBefore / (d2 - d) * 1000, fffixed, 7, 3)
+{$ENDIF EXACKTINFO}
+        ;
+      Finally
+        m1.free;
+        m2.free;
+        button1.enabled := True;
+      End;
     End
     Else Begin
       label1.caption := '';
@@ -196,22 +212,33 @@ Begin
     SelectDirectory('Select directory', '', Path);
     If Path <> '' Then Begin
       button3.enabled := false;
-      f1 := TFileStream.create(Opendialog2.Filename, fmopenread);
       m1 := TMemoryStream.create;
-      m1.CopyFrom(f1, f1.size);
-      m1.position := 0;
-      f1.free;
-      s := ReadString(m1);
       m2 := TMemoryStream.create;
-      d := GetTickCount;
-      LZW.DeCompress(m1, m2);
-      d2 := GetTickCount;
-      m2.position := 0;
-      f2 := TFileStream.create(IncludeTrailingBackslash(Path) + s, fmcreate Or fmopenwrite);
-      f2.CopyFrom(m2, m2.size);
-      f2.free;
-      label1.caption := 'Ready [ Time :' + FloattostrF((d2 - d) / 1000, FFFixed, 7, 3) + ' ].';
-      button3.enabled := True;
+      Try
+        f1 := TFileStream.create(Opendialog2.Filename, fmopenread);
+        Try
+          m1.CopyFrom(f1, f1.size);
+        Finally
+          f1.free;
+        End;
+        m1.position := 0;
+        s := ExtractFileName(ReadString(m1));
+        d := GetTickCount;
+        LZW.DeCompress(m1, m2);
+        d2 := GetTickCount;
+        m2.position := 0;
+        f2 := TFileStream.create(IncludeTrailingBackslash(Path) + s, fmcreate Or fmopenwrite);
+        Try
+          f2.CopyFrom(m2, m2.size);
+        Finally
+          f2.free;
+        End;
+        label1.caption := 'Ready [ Time :' + FloattostrF((d2 - d) / 1000, FFFixed, 7, 3) + ' ].';
+      Finally
+        m1.free;
+        m2.free;
+        button3.enabled := True;
+      End;
     End
     Else Begin
       label1.caption := '';
