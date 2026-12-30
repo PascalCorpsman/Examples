@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ugenmathcalc.pas                                                 1.11.2007 *)
 (*                                                                            *)
-(* Version     : 0.13                                                         *)
+(* Version     : 0.14                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -23,14 +23,7 @@
 (*               implementation, nor anything other that could happen         *)
 (*               or go wrong, use at your own risk.                           *)
 (*                                                                            *)
-(* Known Issues:                                                              *)
-(*              - bei Unären Operanden, kann es vorkommen, das ein noch nicht *)
-(*                evaluierter Baum geschluckt wird                            *)
-(*                => Dann wird das Ergebniss ungültig.                        *)
-(*                Workaround : Durch anpassen der Bindungsstärke der Unären   *)
-(*                             Operanden kann dieses Problem meistens         *)
-(*                             umschifft werden. Wenn nicht fängt der Code    *)
-(*                             dies nun mittels AV ab.                        *)
+(* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Conversion to Unicode                                 *)
@@ -53,6 +46,8 @@
 (*                      Parse does not change the given TokenList anymore     *)
 (*               0.13 - Added SamePriority for binary operators with equal    *)
 (*                      binding (e.g. 6 * 2 div 4)                            *)
+(*               0.14 - Fix Unary operators in front of others, "- sin(1)"    *)
+(*                      Raise exception if the brackets do not match          *)
 (*                                                                            *)
 (******************************************************************************)
 Unit ugenmathcalc;
@@ -219,7 +214,7 @@ Type
     Procedure AddUnOP(Identifer: String; Proc: TUnProc);
 {$ENDIF}
     Procedure ClearOPs; // Löscht die Liste der Operanden
-    Function Parse(TokenList: TTokenarray; Varlist: TVarlist): PCalcTree; // Parst den Baum aus der Tokenliste, Nil wenn diese leer ist oder die Klammern nicht passen, Exception bei sonstigen Fehlern
+    Function Parse(TokenList: TTokenarray; Varlist: TVarlist): PCalcTree; // Parst den Baum aus der Tokenliste, Nil wenn diese leer ist, Exception wenn die Formel ungültig ist
     Function Calc(Value: PCalcTree; Out Result_is_Value: Boolean): Pointer; // Rechnet einen TCalctree aus
     Procedure FreeCalcTree(Value: PCalcTree);
   End;
@@ -822,6 +817,9 @@ Begin
       Raise exception.create('Error "' + InternalSymbol + '" not allowed in tokenlist.');
     End;
   End;
+  If (length(TokenList) <> 0) And Not CheckKlammern(TokenList) Then Begin
+    Raise Exception.Create('Error invalid formula, the brackets do not match.');
+  End;
   setlength(TokenList, length(TokenList)); // Beim Parsen wird die Liste verändert, das darf der Aufrufer nicht merken
   result := ParseTokens(TokenList, Varlist);
 End;
@@ -887,6 +885,13 @@ Function TGenMathCalc.ParseHelper(Var TokenList: TTokenarray; Varlist: TVarlist;
       End;
   End;
 
+  // True, wenn Rechts von index ein Unärer Operator steht, der selbst noch keinen Operanden hat, z.B. das "-" in "- sin 1"
+  Function WaitForUnOP(index: Integer; Const S: Array Of PCalcTree): Boolean;
+  Begin
+    result := (index < High(s)) And (Not s[index + 1]^.alreadyParsed) And
+      assigned(FOperators[s[index + 1]^.Operation].UnProc);
+  End;
+
   Function PosP(Substr: Integer; Const S: Array Of PCalcTree): Integer;
   Var
     i, Last: Integer;
@@ -898,7 +903,7 @@ Function TGenMathCalc.ParseHelper(Var TokenList: TTokenarray; Varlist: TVarlist;
     If assigned(FOperators[Substr].UnProc) Then Begin
       // Unäre Operanden müssen von Rechts nach Links geparst werden
       For i := High(s) Downto 0 Do Begin
-        If (s[i]^.Operation = Substr) And Not (s[i]^.alreadyParsed) Then Begin
+        If (s[i]^.Operation = Substr) And Not (s[i]^.alreadyParsed) And Not WaitForUnOP(i, s) Then Begin
           result := i;
           break;
         End;
@@ -911,7 +916,7 @@ Function TGenMathCalc.ParseHelper(Var TokenList: TTokenarray; Varlist: TVarlist;
         inc(Last);
       // Bei Binären Operanden muss von Links nach Rechts geparst werden, sonst wäre 6 - 3 - 3 = 6
       For i := 0 To High(s) Do Begin
-        If (s[i]^.Operation >= Substr) And (s[i]^.Operation <= Last) And Not (s[i]^.alreadyParsed) Then Begin
+        If (s[i]^.Operation >= Substr) And (s[i]^.Operation <= Last) And Not (s[i]^.alreadyParsed) And Not WaitForUnOP(i, s) Then Begin
           result := i;
           break;
         End;
@@ -1038,7 +1043,8 @@ Begin
     Zwischenliste[i]^.isvalue := true;
   End;
   // Berechnen entsprechend der Bindungen
-  For i := 0 To high(Foperators) Do Begin
+  i := 0;
+  While i <= high(Foperators) Do Begin
     j := PosP(i, Zwischenliste);
     While j <> -1 Do Begin // So lange es den Operator gibt müssen wir ihn Parsen
       If assigned(Foperators[i].BinProc) Or assigned(Foperators[i].SBinProc) Then Begin // Für Binäre Operatoren
@@ -1104,18 +1110,17 @@ Begin
           Zwischenliste[k] := Zwischenliste[k + 1];
 {$ENDIF}
         setlength(Zwischenliste, high(Zwischenliste));
+        // Ein stärker bindender Operator Links davon hat evtl. auf dieses Ergebnis gewartet
+        If (j > 0) And Not Zwischenliste[j - 1]^.alreadyParsed Then i := 0;
       End;
       j := PosP(i, Zwischenliste);
     End;
+    inc(i);
   End;
   (*
-   * Wenn diese AV kommt, dann kann das z.B. Daran liegen, dass
-   * ein UNärer Operator einen anderen Unären Operator gefressen hat, dieser
-   * aber selbst noch nichts gefressen hat.
-   * z.B. "- sin 1"
-   *  hier muss die Bindungsstärke von - kleiner, der von sin sein !!
-   * Allerdings kommt dann immer noch der Fehler wenn man schreibt
-   *    "- sin - 1", hingegen "- sin (-1)" wird richtig aufgelöst
+   * Wenn diese Exception kommt, dann ist die Formel ungültig, z.B. "1 2" oder "2 * / 3".
+   * Unäre Operatoren vor anderen Unären Operatoren ("- sin - 1") werden, unabhängig
+   * von ihrer Bindungsstärke, immer von Rechts nach Links aufgelöst.
    *)
   If high(zwischenliste) <> 0 Then Begin
     Raise exception.create('TGenMathCalc : Internal error, could not evaluate all operands.');
