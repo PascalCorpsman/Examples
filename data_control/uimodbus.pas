@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uimodbus                                                        27.11.2014 *)
 (*                                                                            *)
-(* Version     : 0.09                                                         *)
+(* Version     : 0.10                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -33,6 +33,9 @@
 (*               0.07 Support für Modbus BroadCast                            *)
 (*               0.08 Read Input Registers                                    *)
 (*               0.09 Callback when dropping a frame                          *)
+(*               0.10 - FIX: late TCP answers were taken for the next         *)
+(*                      request, ReadDiscreteInput with Quantity > 255,       *)
+(*                      call OnDroppedFrame in ReadDiscreteInput              *)
 (*                                                                            *)
 (* Echt gute Doku: https://www.simplymodbus.ca/FC04.htm                       *)
 (*                                                                            *)
@@ -63,7 +66,8 @@ Type
   TUIModbusServer = Class
   private
     fcrc: TCRC_Calculator;
-    ftcptn: Word; // die TCP-Transaktionsnummer
+    ftcptn: Word; // die TCP-Transaktionsnummer der letzten Anfrage
+    Procedure IncTransactionNumber;
   protected
     fSendingDevice: TInput; // Only for debugging in Modbus Diagnostic application
     Function HandleRegisterEvent(FC: integer; SlaveID: Byte; Address: Word; Quantity: Byte; TimeOut: integer = 10): tWords;
@@ -108,12 +112,18 @@ Begin
   fSendingDevice := SendingDevice;
   fcrc := TCRC_Calculator.create();
   Mode := mmRTU;
-  ftcptn := 1;
+  ftcptn := 0;
 End;
 
 Destructor TUIModbusServer.destroy;
 Begin
   fcrc.Free;
+End;
+
+Procedure TUIModbusServer.IncTransactionNumber;
+Begin
+  // Jede Anfrage braucht eine eigene Nummer, sonst wird eine verspätete Antwort der neuen Anfrage zugeordnet
+  ftcptn := (ftcptn + 1) And $FFFF;
 End;
 
 Function TUIModbusServer.ReadDiscreteInput(SlaveID: Byte; Address: Word;
@@ -131,6 +141,7 @@ Begin
   // Todo : Einbaun von Checks wie Quantity / 8 <= 125 ...
   Case mode Of
     mmTCP: Begin
+        IncTransactionNumber;
         b := Nil;
         setlength(b, 12);
         b[0] := (ftcptn Shr 8) And $FF;
@@ -143,8 +154,8 @@ Begin
         b[7] := 02;
         b[8] := (Address Shr 8) And $FF;
         b[9] := (Address Shr 0) And $FF;
-        b[10] := 0;
-        b[11] := Quantity;
+        b[10] := (Quantity Shr 8) And $FF;
+        b[11] := (Quantity Shr 0) And $FF;
         rescnt := 9 + ((Quantity - 1) Div 8 + 1);
       End;
     mmrtu: Begin
@@ -154,8 +165,8 @@ Begin
         b[1] := 02;
         b[2] := (Address Shr 8) And $FF;
         b[3] := (Address Shr 0) And $FF;
-        b[4] := Quantity Div 256;
-        b[5] := Quantity;
+        b[4] := (Quantity Shr 8) And $FF;
+        b[5] := (Quantity Shr 0) And $FF;
         crc := fcrc.CalculateCRClen(b, 6);
         b[6] := (crc Shr 0) And $FF;
         b[7] := (crc Shr 8) And $FF;
@@ -188,8 +199,10 @@ Begin
                 inc(c);
               End;
             End;
+          End
+          Else Begin
+            If assigned(OnDroppedFrame) Then OnDroppedFrame(self);
           End;
-          ftcptn := ftcptn + 1;
         End;
       mmrtu: Begin
           // CRC-OK
@@ -206,9 +219,15 @@ Begin
                 inc(c);
               End;
             End;
+          End
+          Else Begin
+            If assigned(OnDroppedFrame) Then OnDroppedFrame(self);
           End;
         End;
     End;
+  End
+  Else Begin
+    If assigned(OnDroppedFrame) Then OnDroppedFrame(self);
   End;
 End;
 
@@ -236,6 +255,7 @@ Begin
   // Todo : Einbaun von Checks wie Quantity <= 125 ...
   Case mode Of
     mmTCP: Begin
+        IncTransactionNumber;
         dat := Nil;
         setlength(dat, 12);
         dat[0] := (ftcptn Shr 8) And $FF;
@@ -282,10 +302,9 @@ Begin
   If result Then Begin // Wir haben was empfangen ist es auch Akzeptiert worden ?
     Case mode Of
       mmTCP: Begin
-          result := dat[7] = $06;
-          If result Then Begin
-            ftcptn := ftcptn + 1;
-          End;
+          result := (dat[0] = (ftcptn Shr 8) And $FF) And
+            (dat[1] = (ftcptn Shr 0) And $FF) And
+            (dat[7] = $06);
         End;
       mmRTU: Begin
           // Theoretisch könnte man hier noch mehr testen ...
@@ -310,6 +329,7 @@ Begin
   assert(length(data) <= 125);
   Case mode Of
     mmTCP: Begin
+        IncTransactionNumber;
         dat := Nil;
         bc := 2 * Length(data) + 7;
         setlength(dat, bc + 6);
@@ -367,10 +387,9 @@ Begin
   If result Then Begin // Wir haben was empfangen ist es auch Akzeptiert worden ?
     Case mode Of
       mmTCP: Begin
-          result := dat[7] = $10;
-          If result Then Begin
-            ftcptn := ftcptn + 1;
-          End;
+          result := (dat[0] = (ftcptn Shr 8) And $FF) And
+            (dat[1] = (ftcptn Shr 0) And $FF) And
+            (dat[7] = $10);
         End;
       mmRTU: Begin
           result := (dat[1] = $10) And (fcrc.CalculateCRC(dat) = 0);
@@ -395,6 +414,7 @@ Begin
   assert(Quantity <= 125);
   Case mode Of
     mmTCP: Begin
+        IncTransactionNumber;
         b := Nil;
         setlength(b, 12);
         b[0] := (ftcptn Shr 8) And $FF;
@@ -450,7 +470,6 @@ Begin
           Else Begin
             If assigned(OnDroppedFrame) Then OnDroppedFrame(self);
           End;
-          ftcptn := ftcptn + 1;
         End;
       mmrtu: Begin
           // CRC-OK
