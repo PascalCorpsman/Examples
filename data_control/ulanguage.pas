@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ulanguage.pas                                                   26.10.2012 *)
 (*                                                                            *)
-(* Version : 0.07                                                             *)
+(* Version : 0.08                                                             *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -43,6 +43,9 @@
 (*                      Bugfix löschen der ungenutzten Einträge hat zu viel   *)
 (*                      gelöscht.                                             *)
 (*                      Anpassungen für Multiplattform                        *)
+(*               0.08 - Bugfix löschen der ungenutzten Einträge löschte zu    *)
+(*                      viel oder stürzte ab, wenn ein Eintrag wie der Anfang *)
+(*                      eines anderen lautet (Form1.Caption, Form1.Caption2)  *)
 (*                                                                            *)
 (******************************************************************************)
 Unit ulanguage;
@@ -171,6 +174,7 @@ Begin
     // Rremove #13 on Windows Plattform
     If value[i] = #13 Then Begin
       value := copy(value, 1, i - 1) + copy(value, i + 1, length(value));
+      continue;
     End;
     // RT in ~0
     If value[i] = #10 Then Begin
@@ -373,38 +377,23 @@ Var
   End;
 
 Var
-  destindex, i: integer;
+  i, j: integer;
 
 Begin
   changed_ := false;
   dest := TStringList.Create;
   dest.LoadFromFile(LanguageFile);
-  destindex := -1;
-  // Sortieren, dann geht das löschen nachher deutlich schneller O(n) anstatt O(N^2)
-  // da das Sortieren im avg nur O(n log(n)) kostet sind wir hier tatsächlich schneller !!
   quick(dest, 1, dest.Count - 1); // Sortieren der in der Datei verwendeten Indizes aber ohne die 1. Zeile [Translation]
-  destindex := 1;
-  quick(UsedList, 0, UsedList.Count - 1); // Sortieren der Benutzten Indizes
-  For i := 1 To dest.count - 1 Do Begin
+  UsedList.CaseSensitive := false;
+  UsedList.Sorted := true; // Dann kostet Find nur O(log(n))
+  For i := dest.count - 1 Downto 1 Do Begin
     // Hier darf natürlich nur der Teil vor dem = klein gemacht werden
     dest[i] := lowercase(copy(dest[i], 1, pos('=', dest[i]))) + copy(dest[i], pos('=', dest[i]) + 1, length(dest[i]));
-  End;
-  For i := 0 To UsedList.count - 1 Do Begin
-    UsedList[i] := lowercase(UsedList[i]);
-  End;
-  // Nun da beide Sortiert sind ( Egal wie, hauptsache Gleich )
-  // Können wir in O(n) den Lösch und Vergleich Vorgang durchführen ( entspricht quasi einer Plateau soche )
-  For i := 0 To UsedList.Count - 1 Do Begin
-    While (pos(UsedList[i], dest[destindex]) <> 1) Do Begin
-      dest.Delete(destindex);
+    // Alles löschen was nicht mehr benutzt wird, der Name muss komplett übereinstimmen
+    If Not UsedList.Find(copy(dest[i], 1, pos('=', dest[i]) - 1), j) Then Begin
+      dest.Delete(i);
       changed_ := true;
     End;
-    inc(destindex);
-  End;
-  // Wenn am Ende noch Einträge sind, welche nicht mehr benutzt sind, werden diese nun auch gelöscht.
-  While destindex < dest.count Do Begin
-    dest.delete(dest.count - 1);
-    changed_ := true;
   End;
   // Nur Bei Änderungen Speichern, das spart HDD Traffic.
   If changed_ Then Begin
