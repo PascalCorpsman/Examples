@@ -31,6 +31,7 @@
 (*                      FIX: Start after Stop of the extended engine          *)
 (*                      FIX: invalid formulas, "0.5" if separator is ","      *)
 (*                      FIX: endless loop if Emitrate = 0                     *)
+(*                      FIX: a-b+c was calculated as a-(b+c)                  *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uopengl_partikelengine;
@@ -407,8 +408,8 @@ Begin
   fCalculater.AddUnOP('cos', @cos_);
   fCalculater.AddBinOP('/', @div_);
   fCalculater.AddBinOP('*', @mul_);
+  fCalculater.AddBinOP('-', @sub_); // Muss vor + stehen, sonst wird a-b+c als a-(b+c) gerechnet
   fCalculater.AddBinOP('+', @add_);
-  fCalculater.AddBinOP('-', @sub_);
   setlength(FVars, 3);
   FVars[0].Callback := true;
   FVars[0].Value := @rnd;
