@@ -16,7 +16,7 @@ Uses
   Classes, SysUtils, Forms, Controls, StdCtrls, Menus, Graphics, LCLIntf, LMessages,
   IntfGraphics, FPImage, ugraphics, uradialtreemenu
   {$IFDEF LCLGTK3}, LazGdk3{$ENDIF}
-  {$IFDEF LCLGTK2}, Gdk2{$ENDIF}
+  {$IFDEF LCLGTK2}, Gdk2, Gtk2Globals{$ENDIF}
   ;
 
 {$IFDEF LCLGTK2}
@@ -836,6 +836,9 @@ Begin
   FExecuted := True;
   Done := False;
   Try
+    {$IFDEF LCLGTK2}
+    Check(Not LastMouse.Down, 'The first click on the popup would be ignored');
+    {$ENDIF}
     Window := PopupHost(FMenu);
     Case FScenario Of
       ckSingleRoot: Begin
@@ -940,6 +943,11 @@ Begin
       FBranchClicks := 0;
       FCloses := 0;
       FError := '';
+      {$IFDEF LCLGTK2}
+      // The opening click, its release got lost while the popup was created.
+      LastMouse.Down := True;
+      LastMouse.WinControl := Application.MainForm;
+      {$ENDIF}
       Application.AddOnIdleHandler(@ClickOnIdle);
       Try
         FMenu.PopUp(260, 220);
