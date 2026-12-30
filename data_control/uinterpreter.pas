@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uInterpreter                                                    ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.04                                                         *)
+(* Version     : 0.05                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -22,11 +22,24 @@
 (*                                                                            *)
 (* Known Issues: none                                                         *)
 (*                                                                            *)
-(* History     : 0.04 - Initial version                                       *)
+(* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Hinzufügen Single, TPixel                             *)
 (*                      Abkapseln in tatsächlich eigentständige Klasse        *)
 (*               0.03 - Unterstützen Proceduren / Externe Calls               *)
 (*               0.04 - Strings                                               *)
+(*               0.05 - FIX: Integer values lost digits (calculated as Single)*)
+(*                      FIX: Local variables were static, recursion gave wrong*)
+(*                           results                                          *)
+(*                      FIX: a - b + c and a * b div c were not evaluated from*)
+(*                           left to right                                    *)
+(*                      FIX: Result type string, strings in records, '//' and *)
+(*                           ';' in strings, more than one record type        *)
+(*                      FIX: 2. if (while, for, ..) was part of the 1. if in  *)
+(*                           'if a then b := 1; if c then ..'                 *)
+(*                      FIX: result of not was an Integer                     *)
+(*                      FIX: AV, Range check, endless loop on invalid code    *)
+(*                      FIX: Stack was not cleaned up after an exception      *)
+(*                      ADD: OnLoop, to be able to cancel endless loops       *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -39,14 +52,12 @@
  *   \-> Tinterpreter.errormessage
  *  Tinterpreter.CallFunction
  *
- * Known Bugs: - When parsing invalid code and throwing Errors, not all memory is freed correct.
- *             - Strings in Records will crash
- *             - Uncommenter does not Know anything about Strings a String like will crash '//'
+ * Known Bugs: - Strings in Records are not allowed to contain ';' if the record is used as parameter or result
  *
  * Übergabeparameter sind (leider) Strings, Structuren werden mittels ; getrennt
  * z.B. TPixel = 1.0;1.0;1.0;1.0
  *
- * Unterstützte Datentypen: Integer, Boolean, Single, TPixel
+ * Unterstützte Datentypen: Integer, Boolean, Single, String, TPixel
  *
  * Unterstützte Sprachkonstrukte (vergleich FreePascal):
  *                 | Konstrukt | Beschreibung                             |
@@ -66,18 +77,18 @@
  *                    + (unär)    | Integer, Single          | Integer, Single
  *                    trunc(unär) | Integer, Single          | Integer
  *                    round(unär) | Integer, Single          | Integer
- *                    /           | Integer, Single          | Single
- *                    div         | Integer                  | Integer
- *                    mod         | Integer                  | Integer
- *                    *           | Integer, Single          | Integer, Single
- *                    +           | Integer, Single          | Integer, Single
- *                    -           | Integer, Single          | Integer, Single
+ *                    /           | Integer, Single          | Single            \
+ *                    div         | Integer                  | Integer           | Gleiche Bindung,
+ *                    mod         | Integer                  | Integer           | von Links nach Rechts
+ *                    *           | Integer, Single          | Integer, Single   /
+ *                    -           | Integer, Single          | Integer, Single   \ Gleiche Bindung,
+ *                    +           | Integer, Single, String  | Integer, Single   / von Links nach Rechts
  *                    not         | Boolean                  | Boolean
  *                    and         | Boolean                  | Boolean
  *                    or          | Boolean                  | Boolean
  *                    xor         | Boolean                  | Boolean
- *                    =           | Integer, Single, Boolean | Boolean
- *                    <>          | Integer, Single          | Boolean
+ *                    =           | Integer, Single, Boolean, String | Boolean
+ *                    <>          | Integer, Single, Boolean, String | Boolean
  *                    >           | Integer, Single          | Boolean
  *                    <           | Integer, Single          | Boolean
  *                    >=          | Integer, Single          | Boolean
@@ -146,7 +157,7 @@ Type
   TVariablenType = (
     vtnone, // -- Ungültig
     vtbool, // = true / false [0 / 1] //Todo: Umbauen wie Float
-    vtint, // int32 (mindestens)      //Todo: Umbauen wie Float
+    vtint, // int32 (mindestens, = PtrInt)      //Todo: Umbauen wie Float
     vtfloat, // = Single
     vtString, // = String
     vtfield, // Der Datentyp ist ein Record als ganzes
@@ -181,6 +192,8 @@ Type
   End;
 
   TProcCallback = Function(Const Params: Array Of String): String Of Object;
+
+  TLoopCallback = Procedure(Sender: TObject; Var Cancel: Boolean) Of Object;
 
   TExternalCall = Record
     Proc: TProcCallback;
@@ -331,6 +344,8 @@ Type
     SolverErrorString: String;
     Solver: TGenMathCalc;
 
+    fOnLoop: TLoopCallback;
+
     Function StringToType(Value: String; valueType: TVariablenType; RecordName: String): PtrInt;
     Function CheckVarname(Value: String): boolean;
     Function CheckFunctionName(value: String): Boolean;
@@ -354,12 +369,23 @@ Type
     Procedure ClearAll;
     Procedure Abbruch(Value: String);
     Function Compileh(count: integer): TCompiledCode;
-    Function PVariableToSingle(Value: Pointer): Single;
-    Function ResolveValue(Value: PVariable): PtrInt;
+    Function TypeOfValue(Value: PVariable): TVariablenType; // Wie Value^.Typ, bei einem Feld eines Records, der Typ des Feldes
+    Function PVariableToDouble(Value: PVariable): Double;
+    Function PVariableToInt(Value: PVariable): PtrInt;
+    Function PVariableToString(Value: PVariable; Const Operand: String): String; // Nur für vtString
+    Function ResolveValue(Value: PVariable): PtrInt; // Das Ergebnis muss mit FreeResolvedValue wieder frei gegeben werden
+    Procedure FreeResolvedValue(Value: PVariable; Resolved: PtrInt); // Ist Value ein Funktionsaufruf, dann gehört das Ergebnis von ResolveValue niemandem
+    Function CalcToString(Tree: PCalcTree): String; // Berechnet einen Übergabeparameter
+    Function CalcToInt(Tree: PCalcTree; Const Construct: String): PtrInt; // Berechnet die Bedingung von if, while und die Grenzen von for
+    Function CreateResult(Typ: TVariablenType; Value: PtrInt): PVariable; // Das Ergebnis eines Operators
+    Function CreateFloatResult(Value: Double): PVariable;
+    Function Compare(Value1, Value2: PVariable; Const Operand: String): Integer; // -1 : Value1 < Value2, 0 : gleich, 1 : Value1 > Value2
+    Procedure CheckLoop; // Wird bei jedem Schleifendurchlauf aufgerufen
+    Procedure CheckStack;
     Function ValueIsFunctionName(Value: String): Boolean;
     Function ValueIsCall(Value: String): Boolean;
     Function IdentExists(Value: String; Line: Integer): Boolean; // Gibt True zurück wenn Value in der Variablenliste auftaucht, und sichtbar ist
-    Procedure SetVar(Name: String; Value: PtrInt; ValueType: TVariablenType; index: integer);
+    Procedure SetVar(Name: String; Value: PtrInt; ValueType: TVariablenType);
     Function GetVarVal(Name: String): PtrInt;
     Function AppendVariable(VarName: TName; VarType: String): TVariablenType; // Fügt fVariables eine Variable Varname, vom Typ Vartype hinzu
     Function FunctionResultType(Functionname: String): TVariablenType; // Gibt den Result Datentyp der angefragten Funktion zurück (nur intern)
@@ -422,6 +448,11 @@ Type
     Function GiveFirstFunction: TProcedure; // Gibt die erste Definierte Funktion zurück (eigentlich ein Hack)
 
     Function RegisterExternalCall(PName: String; params: Array Of TVariablenType; ResType: TVariablenType; Callback: TProcCallback): Boolean;
+
+    (*
+     * Optional, wird vor jedem Schleifendurchlauf aufgerufen. Wird Cancel = true gesetzt, dann bricht CallFunction mit einer Exception ab.
+     *)
+    Property OnLoop: TLoopCallback read fOnLoop write fOnLoop;
   End;
 
 Function VarTypeToStr(Value: TVariablenType): String;
@@ -429,7 +460,7 @@ Function StrToVarType(Value: String): TVariablenType;
 
 Implementation
 
-Uses uncommenter;
+Uses uncommenter{$IFDEF Windows}, windows{$ENDIF};
 
 Var
   (*
@@ -487,45 +518,13 @@ End;
 
 Procedure TCall.Execute;
 Var
-  pst: ^String;
-  ps: PSingle;
-  dummy: Boolean;
   i: Integer;
   paras: TStringArray;
-  tmp: PVariable;
-  r: TRecord;
 Begin
   // 1. Auswerten Aller Parameter
   setlength(paras, Length(fParamCalcTrees));
   For i := 0 To high(fParamCalcTrees) Do Begin
-    tmp := fowner.solver.calc(fParamCalcTrees[i], dummy);
-    Case tmp^.Typ Of
-      vtbool, vtint: Begin
-          paras[i] := inttostr(fowner.ResolveValue(tmp));
-        End;
-      vtString: Begin
-          pst := PtrIntToPtr(fowner.ResolveValue(tmp));
-          paras[i] := pst^;
-        End;
-      vtfloat: Begin
-          ps := PtrIntToPtr(fowner.ResolveValue(tmp));
-          paras[i] := floattostr(ps^, forma);
-        End;
-      vtfieldelement: Begin
-          r := TRecord(PtrIntToPtr(fowner.ResolveValue(tmp)));
-          paras[i] := format('%f', [r.getFieldValueAsSingle(tmp^.RecordFieldIndex)], forma);
-        End;
-      vtfield: Begin
-          r := TRecord(PtrIntToPtr(fowner.ResolveValue(tmp)));
-          paras[i] := r.ValuesToString;
-        End;
-    Else Begin
-        Raise exception.create('ResolveValue, missing type implementation.');
-      End;
-    End;
-    If Not dummy Then Begin
-      fowner.DisposeVariable(tmp);
-    End;
+    paras[i] := fowner.CalcToString(fParamCalcTrees[i]);
   End;
   // 2. Call durch den fowner;
   fowner.CallFunction(Name, paras);
@@ -699,13 +698,21 @@ Begin
   End;
 End;
 
+Function StrToPtrInt(Const Value: String): PtrInt;
+Begin
+{$IFDEF CPU64}
+  result := StrToInt64(Value);
+{$ELSE}
+  result := StrToInt(Value);
+{$ENDIF}
+End;
+
 Procedure TRecord.SetFieldValueByString(Index: integer; Value: String);
 Var
   ps: PSingle;
   pstr: ^String;
 Begin
   // Achtung ist fast identisch zu Tinterpreter.StringToType
-  value := lowercase(value);
   Case fFields[Index].Typ Of
     vtbool, vtint: Begin
         If pos(';', Value) <> 0 Then Begin
@@ -719,7 +726,8 @@ Begin
             fFields[Index].value := 0;
           End
           Else Begin
-            fFields[Index].value := strtoint(value);
+            fFields[Index].value := StrToPtrInt(value);
+            If (fFields[Index].Typ = vtbool) And (fFields[Index].value <> 0) Then fFields[Index].value := 1;
           End;
         End;
       End;
@@ -732,10 +740,9 @@ Begin
       End;
     vtString: Begin
         If pos(';', Value) <> 0 Then Begin
-          Raise exception.Create('Invalid value for float: ' + Value);
+          Raise exception.Create('Invalid value for string: ' + Value);
         End;
         pstr := PtrIntToPtr(fFields[Index].value);
-        // TODO: Ähh stimmt das schon so ?
         pstr^ := value;
       End
   Else Begin
@@ -809,7 +816,7 @@ Begin
         End;
       vtfloat: Begin
           ps := PtrIntToPtr(fFields[i].value);
-          result := result + Format('%f', [ps^], forma);
+          result := result + floattostr(ps^, forma);
         End;
       vtString: Begin
           pstr := PtrIntToPtr(fFields[i].value);
@@ -825,6 +832,7 @@ End;
 Function Tinterpreter.StringToType(Value: String; valueType: TVariablenType;
   RecordName: String): PtrInt;
 Var
+  s: Single;
   ps: PSingle;
   pstr: ^String;
   r: TRecord;
@@ -844,7 +852,8 @@ Begin
             result := 0;
           End
           Else Begin
-            result := strtoint(Value);
+            result := StrToPtrInt(Value);
+            If (valueType = vtbool) And (result <> 0) Then result := 1;
           End;
         End;
       End;
@@ -852,14 +861,12 @@ Begin
         If pos(';', Value) <> 0 Then Begin
           Raise exception.Create('Invalid value for float: ' + Value);
         End;
+        s := strtofloat(value, forma);
         new(ps);
-        ps^ := strtofloat(value, forma);
+        ps^ := s;
         result := PtrToPtrInt(ps);
       End;
     vtString: Begin
-        If pos(';', Value) <> 0 Then Begin // TODO: Das ist so natürlich Quatsch, da es ";" in einem String verbietet.
-          Raise exception.Create('Invalid value for float: ' + Value);
-        End;
         new(pstr);
         pstr^ := value;
         result := PtrToPtrInt(pstr);
@@ -868,17 +875,22 @@ Begin
         For i := 0 To high(FRecords) Do Begin
           If lowercase(FRecords[i].Name) = lowercase(RecordName) Then Begin
             r := TRecord.create();
-            r.CloneFrom(FRecords[i]);
-            value := value + ';';
-            For j := 0 To high(r.fFields) Do Begin
-              If value = '' Then Begin
-                Raise exception.Create('Missing value for ' + RecordName);
+            Try
+              r.CloneFrom(FRecords[i]);
+              value := value + ';';
+              For j := 0 To high(r.fFields) Do Begin
+                If value = '' Then Begin
+                  Raise exception.Create('Missing value for ' + RecordName);
+                End;
+                r.SetFieldValueByString(j, copy(value, 1, pos(';', value) - 1));
+                delete(value, 1, pos(';', value));
               End;
-              r.SetFieldValueByString(j, copy(value, 1, pos(';', value) - 1));
-              delete(value, 1, pos(';', value));
-            End;
-            If value <> '' Then Begin
-              Raise exception.Create('Defined to much fields for ' + RecordName);
+              If value <> '' Then Begin
+                Raise exception.Create('Defined to much fields for ' + RecordName);
+              End;
+            Except
+              r.free;
+              Raise;
             End;
             result := PtrToPtrInt(r);
             exit;
@@ -925,6 +937,7 @@ End;
 Constructor Tinterpreter.create;
 Begin
   Inherited;
+  fOnLoop := Nil;
   setlength(fExternalProcedures, 0);
   setlength(FFunctionlist, 0);
   setlength(FVariables, 0);
@@ -938,15 +951,17 @@ Begin
   FreeSolver;
 End;
 
+Function Tinterpreter.TypeOfValue(Value: PVariable): TVariablenType;
+Begin
+  result := Value^.Typ;
+  If result = vtfieldelement Then
+    result := TRecord(PtrIntToPtr(Value^.Value)).fFields[Value^.RecordFieldIndex].Typ;
+End;
+
 Function Tinterpreter.ResolveValue(Value: PVariable): PtrInt;
 Var
   paras: TSringArray;
   i: Integer;
-  b: Boolean;
-  tmp: PVariable;
-  ps: pSingle;
-  pstr: ^String;
-  r: TRecord;
 Begin
   (*
   ist Value ein Funktionsaufruf wirds aufwendiger
@@ -954,34 +969,7 @@ Begin
   If Value^.Funktionsaufrufzeiger Then Begin
     setlength(paras, high(Value^.uebergabeparameter) + 1);
     For i := 0 To high(paras) Do Begin
-      tmp := Solver.Calc(Value^.uebergabeparameter[i], b);
-      Case tmp^.Typ Of
-        vtbool, vtint: Begin
-            paras[i] := inttostr(ResolveValue(tmp));
-          End;
-        vtfloat: Begin
-            ps := PtrIntToPtr(ResolveValue(tmp));
-            paras[i] := floattostr(ps^, forma);
-          End;
-        vtString: Begin
-            pstr := PtrIntToPtr(ResolveValue(tmp));
-            paras[i] := pstr^;
-          End;
-        vtfieldelement: Begin
-            r := TRecord(PtrIntToPtr(ResolveValue(tmp)));
-            paras[i] := format('%f', [r.getFieldValueAsSingle(tmp^.RecordFieldIndex)], forma);
-          End;
-        vtfield: Begin
-            r := TRecord(PtrIntToPtr(ResolveValue(tmp)));
-            paras[i] := r.ValuesToString;
-          End;
-      Else Begin
-          Raise exception.create('ResolveValue, missing type implementation.');
-        End;
-      End;
-      If Not b Then Begin
-        DisposeVariable(tmp);
-      End;
+      paras[i] := CalcToString(Value^.uebergabeparameter[i]);
     End;
     result := StringToType(CallFunction(Value^.Name, paras), FunctionResultType(Value^.Name), value^.RecordName);
     setlength(paras, 0);
@@ -992,228 +980,203 @@ Begin
       Result := Value^.Value
     Else
       result := getVarVal(Value^.name);
+    // Bei einem Feld eines Records ist das der Record
+    If Value^.Typ = vtfieldelement Then
+      result := TRecord(PtrIntToPtr(result)).fFields[Value^.RecordFieldIndex].value;
   End;
 End;
 
-Function PtrIntToSingle(Value: PtrInt; valueType: TVariablenType; Index: integer): Single;
-Var
-  ps: psingle;
-  r: TRecord;
+Procedure Tinterpreter.FreeResolvedValue(Value: PVariable; Resolved: PtrInt);
 Begin
-  Case valueType Of
-    vtint, vtbool: result := Value;
-    vtfieldelement: Begin
-        r := TRecord(PtrIntToPtr(Value));
-        result := r.getFieldValueAsSingle(index);
-      End;
-    vtfloat: Begin
-        ps := PtrIntToPtr(Value);
-        result := ps^;
-      End;
-  Else Begin
-      Raise Exception.Create('PtrIntToSingle missing type.');
-    End;
-  End;
+  If Value^.Funktionsaufrufzeiger Then
+    DisposeVariable(CreateResult(Value^.Typ, Resolved));
 End;
 
-Function Tinterpreter.PVariableToSingle(Value: Pointer): Single;
+Function Tinterpreter.CalcToString(Tree: PCalcTree): String;
 Var
-  res: PtrInt;
-  pv: PVariable;
+  b: Boolean;
+  p: PVariable;
+  w: PtrInt;
   ps: PSingle;
+  pstr: ^String;
 Begin
-  res := ResolveValue(value);
-  pv := Value;
-  result := PtrIntToSingle(res, pv^.Typ, pv^.RecordFieldIndex);
-  (*
-   * Wenn ResolveValue ein Funktionsaufruf ist, dann muss hier das Ergebnis
-   * Auch wieder frei gegeben werden.
-   *)
-  If pv^.Funktionsaufrufzeiger Then Begin
-    Case pv^.Typ Of
-      vtfieldelement, vtbool, vtint: Begin
-          // Nichts
+  result := '';
+  p := Solver.Calc(Tree, b);
+  Try
+    w := ResolveValue(p);
+    Case TypeOfValue(p) Of
+      vtbool, vtint: Begin
+          result := inttostr(w);
         End;
       vtfloat: Begin
-          ps := PtrIntToPtr(res);
-          dispose(ps);
+          ps := PtrIntToPtr(w);
+          result := floattostr(ps^, forma);
+        End;
+      vtString: Begin
+          pstr := PtrIntToPtr(w);
+          result := pstr^;
+        End;
+      vtfield: Begin
+          result := TRecord(PtrIntToPtr(w)).ValuesToString;
         End;
     Else Begin
-        Raise Exception.Create('Tinterpreter.PVariableToSingle missing type.');
+        Raise exception.create('CalcToString, missing type implementation.');
       End;
     End;
+    FreeResolvedValue(p, w);
+  Finally
+    If Not b Then DisposeVariable(p);
+  End;
+End;
+
+Function Tinterpreter.CalcToInt(Tree: PCalcTree; Const Construct: String): PtrInt;
+Var
+  b: Boolean;
+  p: PVariable;
+Begin
+  p := Solver.Calc(Tree, b);
+  Try
+    // Integer und Boolean müssen nach ResolveValue nicht wieder frei gegeben werden
+    If Not (TypeOfValue(p) In [vtbool, vtint]) Then
+      Raise exception.create('Error invalid Type for "' + Construct + '"');
+    result := ResolveValue(p);
+  Finally
+    If Not b Then DisposeVariable(p);
+  End;
+End;
+
+Function Tinterpreter.PVariableToDouble(Value: PVariable): Double;
+Var
+  res: PtrInt;
+  ps: PSingle;
+Begin
+  If Not (TypeOfValue(Value) In [vtbool, vtint, vtfloat]) Then
+    Raise Exception.Create('Tinterpreter.PVariableToDouble missing type.');
+  res := ResolveValue(value);
+  If TypeOfValue(Value) = vtfloat Then Begin
+    ps := PtrIntToPtr(res);
+    result := ps^;
+  End
+  Else Begin
+    result := res;
+  End;
+  FreeResolvedValue(Value, res);
+End;
+
+Function Tinterpreter.PVariableToInt(Value: PVariable): PtrInt;
+Begin
+  If Not (TypeOfValue(Value) In [vtbool, vtint]) Then
+    Raise Exception.Create('Tinterpreter.PVariableToInt missing type.');
+  result := ResolveValue(value); // Muss nicht wieder frei gegeben werden
+End;
+
+Function Tinterpreter.PVariableToString(Value: PVariable; Const Operand: String): String;
+Var
+  res: PtrInt;
+  pstr: ^String;
+Begin
+  If TypeOfValue(Value) <> vtString Then
+    Raise exception.create('Error invalid Type for "' + Operand + '"');
+  res := ResolveValue(value);
+  pstr := PtrIntToPtr(res);
+  result := pstr^;
+  FreeResolvedValue(Value, res);
+End;
+
+Function Tinterpreter.CreateResult(Typ: TVariablenType; Value: PtrInt): PVariable;
+Begin
+  new(result);
+  result^.Funktionsaufrufzeiger := false;
+  setlength(result^.uebergabeparameter, 0);
+  result^.Name := 'const';
+  result^.Line := -1;
+  result^.Typ := Typ;
+  result^.Value := Value;
+  result^.RecordFieldIndex := 0;
+  result^.RecordName := '';
+End;
+
+Function Tinterpreter.CreateFloatResult(Value: Double): PVariable;
+Var
+  ps: PSingle;
+Begin
+  new(ps);
+  ps^ := Value;
+  result := CreateResult(vtfloat, PtrToPtrInt(ps));
+End;
+
+Function Tinterpreter.Compare(Value1, Value2: PVariable; Const Operand: String): Integer;
+Var
+  t1, t2: TVariablenType;
+  i1, i2: PtrInt;
+  v1, v2: Double;
+Begin
+  t1 := TypeOfValue(Value1);
+  t2 := TypeOfValue(Value2);
+  // geht nur mit Scalaren
+  If (t1 In [vtfield, vtString]) Or (t2 In [vtfield, vtString]) Then Begin
+    Raise exception.create('Error invalid Type for "' + Operand + '"');
+  End;
+  result := 0;
+  If (t1 = vtfloat) Or (t2 = vtfloat) Then Begin
+    v1 := PVariableToDouble(Value1);
+    v2 := PVariableToDouble(Value2);
+    If v1 < v2 Then result := -1;
+    If v1 > v2 Then result := 1;
+  End
+  Else Begin
+    i1 := PVariableToInt(Value1);
+    i2 := PVariableToInt(Value2);
+    If i1 < i2 Then result := -1;
+    If i1 > i2 Then result := 1;
   End;
 End;
 
 Function Tinterpreter.Greater(Value1, Value2: Pointer): Pointer;
-Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
 Begin
-  pv1 := value1;
-  pv2 := value2;
-  // > geht nur mit Scalaren
-  If (pv1^.Typ In [vtfield, vtString]) Or
-    (pv2^.Typ In [vtfield, vtString]) Then Begin
-    Raise exception.create('Error invalid Type for ">"');
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  v2 := PVariableToSingle(value2);
-  p^.Typ := vtbool;
-  p^.Value := ord(v1 > v2);
-  result := p;
+  result := CreateResult(vtbool, ord(Compare(Value1, Value2, '>') > 0));
 End;
 
 Function Tinterpreter.Equal(Value1, Value2: Pointer): Pointer;
 Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
-  ps1, ps2: ^String;
+  s1, s2: String;
 Begin
-  pv1 := value1;
-  pv2 := value2;
-  // = geht nur mit Scalaren
-  If (pv1^.Typ In [vtfield]) Or
-    (pv2^.Typ In [vtfield]) Then Begin
-    Raise exception.create('Error invalid Type for "="');
-  End;
-  If ((pv1^.Typ = vtString) And (pv2^.Typ <> vtString)) Or
-    ((pv1^.Typ <> vtString) And (pv2^.Typ = vtString)) Then Begin
-    Raise exception.create('Error invalid Type for "="');
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  If (pv1^.Typ = vtString) Then Begin // String Vergleich
-    ps1 := PtrIntToPtr(ResolveValue(pv1));
-    ps2 := PtrIntToPtr(ResolveValue(pv2));
-    p^.Typ := vtbool;
-    p^.Value := ord(ps1^ = ps2^);
+  If (TypeOfValue(Value1) = vtString) Or (TypeOfValue(Value2) = vtString) Then Begin // String Vergleich
+    s1 := PVariableToString(Value1, '=');
+    s2 := PVariableToString(Value2, '=');
+    result := CreateResult(vtbool, ord(s1 = s2));
   End
-  Else Begin
-    v1 := PVariableToSingle(value1);
-    v2 := PVariableToSingle(value2);
-    p^.Typ := vtbool;
-    p^.Value := ord(v1 = v2);
-  End;
-  result := p;
+  Else
+    result := CreateResult(vtbool, ord(Compare(Value1, Value2, '=') = 0));
 End;
 
 Function Tinterpreter.NotEqual(Value1, Value2: Pointer): Pointer;
 Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
-  ps1, ps2: ^String;
+  s1, s2: String;
 Begin
-  pv1 := value1;
-  pv2 := value2;
-  // * geht nur mit Scalaren
   // Todo : Eigentlich könnte man das auch für TPixel machen :-)
-  If (pv1^.Typ In [vtfield]) Or
-    (pv2^.Typ In [vtfield]) Then Begin
-    Raise exception.create('Error invalid Type for "<>"');
-  End;
-  If ((pv1^.Typ = vtString) And (pv2^.Typ <> vtString)) Or
-    ((pv1^.Typ <> vtString) And (pv2^.Typ = vtString)) Then Begin
-    Raise exception.create('Error invalid Type for "<>"');
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  If (pv1^.Typ = vtString) Then Begin // String Vergleich
-    ps1 := PtrIntToPtr(ResolveValue(pv1));
-    ps2 := PtrIntToPtr(ResolveValue(pv2));
-    p^.Typ := vtbool;
-    p^.Value := ord(ps1^ <> ps2^);
+  If (TypeOfValue(Value1) = vtString) Or (TypeOfValue(Value2) = vtString) Then Begin // String Vergleich
+    s1 := PVariableToString(Value1, '<>');
+    s2 := PVariableToString(Value2, '<>');
+    result := CreateResult(vtbool, ord(s1 <> s2));
   End
-  Else Begin
-    v1 := PVariableToSingle(value1);
-    v2 := PVariableToSingle(value2);
-    p^.Typ := vtbool;
-    p^.Value := ord(v1 <> v2);
-  End;
-  result := p;
+  Else
+    result := CreateResult(vtbool, ord(Compare(Value1, Value2, '<>') <> 0));
 End;
 
 Function Tinterpreter.Lesser(Value1, Value2: Pointer): Pointer;
-Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
 Begin
-  pv1 := value1;
-  pv2 := value2;
-  // * geht nur mit Scalaren
-  If (pv1^.Typ In [vtfield, vtString]) Or
-    (pv2^.Typ In [vtfield, vtString]) Then Begin
-    Raise exception.create('Error invalid Type for "<"');
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  v2 := PVariableToSingle(value2);
-  p^.Typ := vtbool;
-  p^.Value := ord(v1 < v2);
-  result := p;
+  result := CreateResult(vtbool, ord(Compare(Value1, Value2, '<') < 0));
 End;
 
 Function Tinterpreter.GreaterOrEqual(Value1, Value2: Pointer): Pointer;
-Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
 Begin
-  pv1 := value1;
-  pv2 := value2;
-  // * geht nur mit Scalaren
-  If (pv1^.Typ In [vtfield, vtString]) Or
-    (pv2^.Typ In [vtfield, vtString]) Then Begin
-    Raise exception.create('Error invalid Type for ">="');
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  v2 := PVariableToSingle(value2);
-  p^.Typ := vtbool;
-  p^.Value := ord(v1 >= v2);
-  result := p;
+  result := CreateResult(vtbool, ord(Compare(Value1, Value2, '>=') >= 0));
 End;
 
 Function Tinterpreter.LesserOrEqual(Value1, Value2: Pointer): Pointer;
-Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
 Begin
-  pv1 := value1;
-  pv2 := value2;
-  // * geht nur mit Scalaren
-  If (pv1^.Typ In [vtfield, vtString]) Or
-    (pv2^.Typ In [vtfield, vtString]) Then Begin
-    Raise exception.create('Error invalid Type for "<="');
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  v2 := PVariableToSingle(value2);
-  p^.Typ := vtbool;
-  p^.Value := ord(v1 <= v2);
-  result := p;
+  result := CreateResult(vtbool, ord(Compare(Value1, Value2, '<=') <= 0));
 End;
 
 (*
@@ -1222,466 +1185,249 @@ Short Circuit AND
 
 Function Tinterpreter.SAND_(Value1, Value2: Pointer; Var ShortCircuit: Boolean
   ): Pointer;
-Var
-  v1, v2, p: PVariable;
-  w1, w2: Integer;
 Begin
-  v1 := Value1;
-  v2 := Value2;
-  If Not (v1^.Typ = vtbool) Then Begin
-    Raise Exception.Create('invalid type for and : ' + VarTypeToStr(v1^.Typ));
+  If TypeOfValue(Value1) <> vtbool Then Begin
+    Raise Exception.Create('Error invalid Type for "and"');
   End;
-  If (Not ShortCircuit) And (Not (v2^.Typ = vtbool)) Then Begin
-    Raise Exception.Create('invalid type for and : ' + VarTypeToStr(v2^.Typ));
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Typ := vtBool;
-  p^.Line := -1;
   // Wenns die Möglichkeit auf eine Abkürzung gibt, dann müssen wir das nun testen
   If ShortCircuit Then Begin
-    // Short Circuit nur für Boolean
-    If (v1^.Typ = vtbool) Then Begin
-      w1 := ResolveValue(v1);
-      p^.Value := w1;
-      result := p;
-      If (w1 = 0) Then Begin
-        // Wir können den ShortCircuit anwenden wenn wir Boolean haben und
-        // auf  false and X getestet haben.
-        ShortCircuit := false;
-      End;
-    End
-    Else Begin
-      // Wenn keine ShortCicuit abkürzung gemacht werden konnte, dann müssen
-      // wir den Speicher Freigeben und sonst nichts weiter tun,
-      // Da Genmathcalc automatisch noch mal Sand_ aufruft.
-      dispose(p);
-      result := v1;
-    End;
+    result := CreateResult(vtbool, PVariableToInt(Value1));
+    // Wir können den ShortCircuit anwenden wenn wir auf false and X getestet haben.
+    // Sonst ruft Genmathcalc automatisch noch mal Sand_ auf.
+    If PVariable(result)^.Value = 0 Then ShortCircuit := false;
   End
   Else Begin
-    If (v1^.Typ = v2^.Typ) Then Begin
-      w1 := ResolveValue(v1);
-      w2 := ResolveValue(v2);
-      p^.Value := w1 And w2;
-    End
-    Else
-      Raise exception.create('Error invalid Type for "and"');
-    result := p;
+    // Value1 wurde beim ersten Aufruf bereits ausgewertet und darf wegen möglicher Seiteneffekte nicht nochmal aufgerufen werden
+    If TypeOfValue(Value2) <> vtbool Then Begin
+      Raise Exception.Create('Error invalid Type for "and"');
+    End;
+    result := CreateResult(vtbool, PVariableToInt(Value2)); // Hier ist klar, dass Value1 = true ist
   End;
 End;
 
 Function Tinterpreter.SOr_(Value1, Value2: Pointer; Var ShortCircuit: Boolean
   ): Pointer;
-Var
-  v1, v2, p: PVariable;
-  w1, w2: Integer;
 Begin
-  v1 := Value1;
-  v2 := Value2;
-  If Not (v1^.Typ = vtbool) Then Begin
-    Raise Exception.Create('invalid type for or : ' + VarTypeToStr(v1^.Typ));
+  If TypeOfValue(Value1) <> vtbool Then Begin
+    Raise Exception.Create('Error invalid Type for "or"');
   End;
-  If (Not ShortCircuit) And (Not (v2^.Typ = vtbool)) Then Begin
-    Raise Exception.Create('invalid type for or : ' + VarTypeToStr(v2^.Typ));
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Typ := vtbool;
-  p^.Line := -1;
   // Wenns die Möglichkeit auf eine Abkürzung gibt, dann müssen wir das nun testen
   If ShortCircuit Then Begin
-    // Short Circuit nur für Boolean
-    If (v1^.Typ = vtbool) Then Begin
-      w1 := ResolveValue(v1);
-      p^.Value := w1;
-      result := p;
-      If (w1 <> 0) Then Begin
-        // Wir können den ShortCircuit anwenden wenn wir Boolena haben und
-        // auf  false and X getestet haben.
-        ShortCircuit := false;
-      End;
-    End
-    Else Begin
-      // Wenn keine ShortCicuit abkürzung gemacht werden konnte, dann müssen
-      // wir den Speicher Freigeben und sonst nichts weiter tun,
-      // Da Genmathcalc automatisch noch mal Sand_ aufruft.
-      dispose(p);
-      result := v1;
-    End;
+    result := CreateResult(vtbool, PVariableToInt(Value1));
+    // Wir können den ShortCircuit anwenden wenn wir auf true or X getestet haben.
+    // Sonst ruft Genmathcalc automatisch noch mal Sor_ auf.
+    If PVariable(result)^.Value <> 0 Then ShortCircuit := false;
   End
   Else Begin
-    If (v1^.Typ = v2^.Typ) Then Begin
-      w1 := ResolveValue(v1);
-      w2 := ResolveValue(v2);
-      p^.Value := w1 Or w2;
-    End
-    Else
-      Raise exception.create('Error invalid Type for "and"');
-    result := p;
+    // Value1 wurde beim ersten Aufruf bereits ausgewertet und darf wegen möglicher Seiteneffekte nicht nochmal aufgerufen werden
+    If TypeOfValue(Value2) <> vtbool Then Begin
+      Raise Exception.Create('Error invalid Type for "or"');
+    End;
+    result := CreateResult(vtbool, PVariableToInt(Value2)); // Hier ist klar, dass Value1 = false ist
   End;
 End;
 
 Function Tinterpreter.XOR_(Value1, Value2: Pointer): Pointer;
 Var
-  v1, v2, p: PVariable;
-  w1, w2: INteger;
+  i1, i2: PtrInt;
 Begin
-  v1 := Value1;
-  v2 := Value2;
-  If Not (v1^.Typ = vtbool) Then Begin
-    Raise Exception.Create('invalid type for xor : ' + VarTypeToStr(v1^.Typ));
+  If (TypeOfValue(Value1) <> vtbool) Or (TypeOfValue(Value2) <> vtbool) Then Begin
+    Raise Exception.Create('Error invalid Type for "xor"');
   End;
-  If Not (v2^.Typ = vtbool) Then Begin
-    Raise Exception.Create('invalid type for xor : ' + VarTypeToStr(v2^.Typ));
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Typ := vtBool;
-  p^.Line := -1;
-  If (v1^.Typ = v2^.Typ) Then Begin
-    w1 := ResolveValue(v1);
-    w2 := ResolveValue(v2);
-    p^.Value := w1 Xor w2;
-  End
-  Else
-    Raise exception.create('Error invalid Type for "Xor"');
-  result := p;
+  i1 := PVariableToInt(Value1);
+  i2 := PVariableToInt(Value2);
+  result := CreateResult(vtbool, ord(i1 <> i2));
 End;
 
 Function Tinterpreter.PLus_(Value1, Value2: Pointer): Pointer;
 Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
-  ps: PSingle;
-  ps1, ps2, pps: ^String;
+  s1, s2: String;
+  pstr: ^String;
+  t1, t2: TVariablenType;
+  i1, i2: PtrInt;
+  v1, v2: Double;
 Begin
-  pv1 := value1;
-  pv2 := value2;
+  t1 := TypeOfValue(Value1);
+  t2 := TypeOfValue(Value2);
+  If (t1 = vtString) Or (t2 = vtString) Then Begin
+    s1 := PVariableToString(Value1, '+');
+    s2 := PVariableToString(Value2, '+');
+    new(pstr);
+    pstr^ := s1 + s2;
+    result := CreateResult(vtString, PtrToPtrInt(pstr));
+    exit;
+  End;
   // + geht nur mit Scalaren
-  If (pv1^.Typ In [vtbool, vtfield]) Or
-    (pv2^.Typ In [vtbool, vtfield]) Then Begin
+  If (t1 In [vtbool, vtfield]) Or (t2 In [vtbool, vtfield]) Then Begin
     Raise exception.create('Error invalid Type for "+"');
   End;
-  If ((pv1^.Typ = vtString) And (pv2^.Typ <> vtString)) Or
-    ((pv1^.Typ <> vtString) And (pv2^.Typ = vtString)) Then Begin
-    Raise exception.create('Error invalid Type for "+"');
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  If (pv1^.Typ = vtString) Then Begin
-    ps1 := PtrIntToPtr(ResolveValue(pv1));
-    ps2 := PtrIntToPtr(ResolveValue(pv2));
-    p^.Typ := vtString;
-    new(pps);
-    pps^ := ps1^ + ps2^;
-    p^.Value := PtrToPtrInt(pps);
+  If (t1 = vtint) And (t2 = vtint) Then Begin
+    i1 := PVariableToInt(Value1);
+    i2 := PVariableToInt(Value2);
+    result := CreateResult(vtint, i1 + i2);
   End
   Else Begin
-    v1 := PVariableToSingle(value1);
-    v2 := PVariableToSingle(value2);
-    If (pv1^.Typ = vtint) And (pv2^.Typ = vtint) Then Begin
-      p^.Typ := vtint;
-      p^.Value := round(v1 + v2);
-    End
-    Else Begin
-      p^.Typ := vtfloat;
-      new(ps);
-      ps^ := v1 + v2;
-      p^.Value := PtrToPtrInt(ps);
-    End;
+    v1 := PVariableToDouble(Value1);
+    v2 := PVariableToDouble(Value2);
+    result := CreateFloatResult(v1 + v2);
   End;
-  result := p;
 End;
 
 Function Tinterpreter.Minus_(Value1, Value2: Pointer): Pointer;
 Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
-  ps: PSingle;
+  t1, t2: TVariablenType;
+  i1, i2: PtrInt;
+  v1, v2: Double;
 Begin
-  pv1 := value1;
-  pv2 := value2;
+  t1 := TypeOfValue(Value1);
+  t2 := TypeOfValue(Value2);
   // - geht nur mit Scalaren
-  If (pv1^.Typ In [vtbool, vtfield, vtString]) Or
-    (pv2^.Typ In [vtbool, vtfield, vtString]) Then Begin
+  If (t1 In [vtbool, vtfield, vtString]) Or (t2 In [vtbool, vtfield, vtString]) Then Begin
     Raise exception.create('Error invalid Type for "-"');
   End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  v2 := PVariableToSingle(value2);
-  If (pv1^.Typ = vtint) And (pv2^.Typ = vtint) Then Begin
-    p^.Typ := vtint;
-    p^.Value := round(v1 - v2);
+  If (t1 = vtint) And (t2 = vtint) Then Begin
+    i1 := PVariableToInt(Value1);
+    i2 := PVariableToInt(Value2);
+    result := CreateResult(vtint, i1 - i2);
   End
   Else Begin
-    p^.Typ := vtfloat;
-    new(ps);
-    ps^ := v1 - v2;
-    p^.Value := PtrToPtrInt(ps);
+    v1 := PVariableToDouble(Value1);
+    v2 := PVariableToDouble(Value2);
+    result := CreateFloatResult(v1 - v2);
   End;
-  result := p;
 End;
 
 Function Tinterpreter.uPlus_(Value1: Pointer): Pointer;
-Var
-  pv1, p: PVariable;
-  v1: Single;
-  ps: PSingle;
 Begin
-  pv1 := value1;
-  // +geht nur mit Scalaren
-  If (pv1^.Typ In [vtbool, vtfield, vtString]) Then Begin
-    Raise exception.create('Error invalid Type for "+"');
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  If (pv1^.Typ = vtint) Then Begin
-    p^.Typ := vtint;
-    p^.Value := round(v1);
-  End
+  // + geht nur mit Scalaren
+  Case TypeOfValue(Value1) Of
+    vtint: result := CreateResult(vtint, PVariableToInt(Value1));
+    vtfloat: result := CreateFloatResult(PVariableToDouble(Value1));
   Else Begin
-    p^.Typ := vtfloat;
-    new(ps);
-    ps^ := v1;
-    p^.Value := PtrToPtrInt(ps);
+      Raise exception.create('Error invalid Type for "+"');
+    End;
   End;
-  result := p;
 End;
 
 Function Tinterpreter.uMinus_(Value1: Pointer): Pointer;
-Var
-  pv1, p: PVariable;
-  v1: Single;
-  ps: PSingle;
 Begin
-  pv1 := value1;
   // - geht nur mit Scalaren
-  If (pv1^.Typ In [vtbool, vtfield, vtString]) Then Begin
-    Raise exception.create('Error invalid Type for "-"');
-  End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  If (pv1^.Typ = vtint) Then Begin
-    p^.Typ := vtint;
-    p^.Value := -round(v1);
-  End
+  Case TypeOfValue(Value1) Of
+    vtint: result := CreateResult(vtint, -PVariableToInt(Value1));
+    vtfloat: result := CreateFloatResult(-PVariableToDouble(Value1));
   Else Begin
-    p^.Typ := vtfloat;
-    new(ps);
-    ps^ := -v1;
-    p^.Value := PtrToPtrInt(ps);
+      Raise exception.create('Error invalid Type for "-"');
+    End;
   End;
-  result := p;
 End;
 
 Function Tinterpreter.not_(Value1: Pointer): Pointer;
-Var
-  p, v1: PVariable;
-  w: Integer;
 Begin
-  v1 := Value1;
-  If Not (v1^.Typ = vtbool) Then Begin
-    Raise Exception.Create('invalid type for not : ' + VarTypeToStr(v1^.Typ));
+  If TypeOfValue(Value1) <> vtbool Then Begin
+    Raise Exception.Create('Error invalid Type for "not"');
   End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Typ := vtint;
-  p^.Line := -1;
-  w := ResolveValue(v1);
-  If v1^.Typ = vtbool Then Begin
-    If (w = 0) Then
-      w := 1
-    Else
-      w := 0;
-  End
-  Else Begin
-    p^.Value := Not w; //-- Einfach nur Not funktioniert nicht, da Bitweise gedreht wird !!
-  End;
-  p^.Value := w;
-  result := p;
+  result := CreateResult(vtbool, ord(PVariableToInt(Value1) = 0));
 End;
 
 Function Tinterpreter.Mul_(Value1, Value2: Pointer): Pointer;
 Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
-  ps: PSingle;
+  t1, t2: TVariablenType;
+  i1, i2: PtrInt;
+  v1, v2: Double;
 Begin
-  pv1 := value1;
-  pv2 := value2;
+  t1 := TypeOfValue(Value1);
+  t2 := TypeOfValue(Value2);
   // * geht nur mit Scalaren
-  If (pv1^.Typ In [vtbool, vtfield, vtString]) Or
-    (pv2^.Typ In [vtbool, vtfield, vtString]) Then Begin
+  If (t1 In [vtbool, vtfield, vtString]) Or (t2 In [vtbool, vtfield, vtString]) Then Begin
     Raise exception.create('Error invalid Type for "*"');
   End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  v2 := PVariableToSingle(value2);
-  If (pv1^.Typ = vtint) And (pv2^.Typ = vtint) Then Begin
-    p^.Typ := vtint;
-    p^.Value := round(v1 * v2);
+  If (t1 = vtint) And (t2 = vtint) Then Begin
+    i1 := PVariableToInt(Value1);
+    i2 := PVariableToInt(Value2);
+    result := CreateResult(vtint, i1 * i2);
   End
   Else Begin
-    p^.Typ := vtfloat;
-    new(ps);
-    ps^ := v1 * v2;
-    p^.Value := PtrToPtrInt(ps);
+    v1 := PVariableToDouble(Value1);
+    v2 := PVariableToDouble(Value2);
+    result := CreateFloatResult(v1 * v2);
   End;
-  result := p;
 End;
 
 Function Tinterpreter.div_(Value1, Value2: Pointer): Pointer;
 Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
+  v1, v2: PtrInt;
 Begin
-  pv1 := value1;
-  pv2 := value2;
-  // div geht nur mit Scalaren
-  If (pv1^.Typ <> vtint) Or
-    (pv2^.Typ <> vtint) Then Begin
+  // div geht nur mit Integer
+  If (TypeOfValue(Value1) <> vtint) Or (TypeOfValue(Value2) <> vtint) Then Begin
     Raise exception.create('Error invalid Type for "div"');
   End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  v2 := PVariableToSingle(value2);
-  If round(v2) = 0 Then Begin
+  v1 := PVariableToInt(Value1);
+  v2 := PVariableToInt(Value2);
+  If v2 = 0 Then Begin
     Raise Exception.Create('Error div by 0.');
   End;
-  p^.Typ := vtint;
-  p^.Value := round(v1) Div round(v2);
-  result := p;
+  If v2 = -1 Then // Sonst gibt es bei der kleinsten Zahl einen Überlauf
+    result := CreateResult(vtint, -v1)
+  Else
+    result := CreateResult(vtint, v1 Div v2);
 End;
 
 Function Tinterpreter.floatdiv_(Value1, Value2: Pointer): Pointer;
 Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
-  ps: PSingle;
+  v1, v2: Double;
 Begin
-  pv1 := value1;
-  pv2 := value2;
   // / geht nur mit Scalaren
-  If (pv1^.Typ In [vtbool, vtfield, vtString]) Or
-    (pv2^.Typ In [vtbool, vtfield, vtString]) Then Begin
+  If (TypeOfValue(Value1) In [vtbool, vtfield, vtString]) Or
+    (TypeOfValue(Value2) In [vtbool, vtfield, vtString]) Then Begin
     Raise exception.create('Error invalid Type for "/"');
   End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  v2 := PVariableToSingle(value2);
+  v1 := PVariableToDouble(Value1);
+  v2 := PVariableToDouble(Value2);
   If v2 = 0 Then Begin
     Raise Exception.Create('Division by 0');
   End;
-  p^.Typ := vtfloat;
-  new(ps);
-  ps^ := v1 / v2;
-  p^.Value := PtrToPtrInt(ps);
-  result := p;
+  result := CreateFloatResult(v1 / v2);
 End;
 
 Function Tinterpreter.Mod_(Value1, Value2: Pointer): Pointer;
 Var
-  pv1, pv2, p: PVariable;
-  v1, v2: Single;
+  v1, v2: PtrInt;
 Begin
-  pv1 := value1;
-  pv2 := value2;
-  // mod geht nur mit Scalaren
-  If (pv1^.Typ <> vtint) Or
-    (pv2^.Typ <> vtint) Then Begin
+  // mod geht nur mit Integer
+  If (TypeOfValue(Value1) <> vtint) Or (TypeOfValue(Value2) <> vtint) Then Begin
     Raise exception.create('Error invalid Type for "mod"');
   End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  v2 := PVariableToSingle(value2);
-  If round(v2) = 0 Then Begin
+  v1 := PVariableToInt(Value1);
+  v2 := PVariableToInt(Value2);
+  If v2 = 0 Then Begin
     Raise Exception.Create('Error mod by 0.');
   End;
-  p^.Typ := vtint;
-  p^.Value := round(v1) Mod round(v2);
-  result := p;
+  If v2 = -1 Then // Sonst gibt es bei der kleinsten Zahl einen Überlauf
+    result := CreateResult(vtint, 0)
+  Else
+    result := CreateResult(vtint, v1 Mod v2);
 End;
 
 Function Tinterpreter.Round_(Value1: Pointer): Pointer;
-Var
-  pv1, p: PVariable;
-  v1: Single;
 Begin
-  pv1 := value1;
-  If (pv1^.Typ <> vtint) And
-    (pv1^.Typ <> vtfloat) Then Begin
-    Raise exception.create('Error invalid Type for "Round"');
+  Case TypeOfValue(Value1) Of
+    vtint: result := CreateResult(vtint, PVariableToInt(Value1));
+    vtfloat: result := CreateResult(vtint, round(PVariableToDouble(Value1)));
+  Else Begin
+      Raise exception.create('Error invalid Type for "Round"');
+    End;
   End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  p^.Typ := vtint;
-  p^.Value := round(v1);
-  result := p;
 End;
 
 Function Tinterpreter.Trunc_(Value1: Pointer): Pointer;
-Var
-  pv1, p: PVariable;
-  v1: Single;
 Begin
-  pv1 := value1;
-  If (pv1^.Typ <> vtint) And
-    (pv1^.Typ <> vtfloat) Then Begin
-    Raise exception.create('Error invalid Type for "Trunc"');
+  Case TypeOfValue(Value1) Of
+    vtint: result := CreateResult(vtint, PVariableToInt(Value1));
+    vtfloat: result := CreateResult(vtint, trunc(PVariableToDouble(Value1)));
+  Else Begin
+      Raise exception.create('Error invalid Type for "Trunc"');
+    End;
   End;
-  new(p);
-  p^.Funktionsaufrufzeiger := false;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
-  v1 := PVariableToSingle(value1);
-  p^.Typ := vtint;
-  p^.Value := trunc(v1);
-  result := p;
 End;
 
 Procedure Tinterpreter.DisposeVariable(Value: Pointer);
@@ -1766,15 +1512,12 @@ End;
 Function Tinterpreter.CreateVariable(Value: String): Pointer;
 Var
   p: PVariable;
+  s: Single;
   pp: Psingle;
   pstr: ^String;
   oValue: String;
 Begin
-  new(p);
-  p^.Funktionsaufrufzeiger := False;
-  setlength(p^.uebergabeparameter, 0);
-  p^.Name := 'const';
-  p^.Line := -1;
+  p := CreateResult(vtint, 0);
   oValue := Value;
   Value := Lowercase(Value);
   If (Value = 'true') Or (Value = 'false') Then Begin
@@ -1797,10 +1540,12 @@ Begin
         Try
           If Not (value[1] In ['0'..'9']) Then // <-- Verhindern das Hex zahlen Akzeptiert werden.
             Raise exception.create(''); // Erzeugt einfach nur eine AV, die unten abgefangen wird, deswegen kann diese hier Leer sein.
+          s := strtofloat(Value, forma);
           new(pp);
-          pp^ := strtofloat(Value, forma);
+          pp^ := s;
           p^.Value := PtrToPtrInt(pp);
         Except
+          dispose(p);
           SolverErrorString := SolverErrorString + LineEnding + 'Error "' + Value + '" is not bool or int or single ( maybe "' + value + '" is not a declared variable).';
           Raise;
         End;
@@ -1810,9 +1555,10 @@ Begin
         Try
           If Not (value[1] In ['0'..'9']) Then // <-- Verhindern das Hex zahlen Akzeptiert werden.
             Raise exception.create(''); // Erzeugt einfach nur eine AV, die unten abgefangen wird, deswegen kann diese hier Leer sein.
-          p^.Value := strtoint(Value);
+          p^.Value := StrToPtrInt(Value);
         Except
-          SolverErrorString := SolverErrorString + LineEnding + 'Error "' + Value + '" is not bool or int or single ( maybe "' + value + ' is not a declared variable).';
+          dispose(p);
+          SolverErrorString := SolverErrorString + LineEnding + 'Error "' + Value + '" is not bool or int or single ( maybe "' + value + '" is not a declared variable).';
           Raise;
         End;
       End;
@@ -1843,11 +1589,11 @@ Begin
   solver.addUnOP('trunc', @Trunc_);
   solver.addUnOP('round', @Round_);
   solver.addBinOP('/', @floatdiv_);
-  solver.AddBinOP('div', @div_);
-  solver.AddBinOP('mod', @Mod_);
-  solver.AddBinOP('*', @Mul_);
-  solver.AddBinOP('+', @Plus_);
+  solver.AddBinOP('div', @div_, true);
+  solver.AddBinOP('mod', @Mod_, true);
+  solver.AddBinOP('*', @Mul_, true);
   solver.AddBinOP('-', @Minus_);
+  solver.AddBinOP('+', @Plus_, true);
   // Boolean Operatoren
   solver.AddUnOP('not', @not_);
   solver.AddShortBinOP('and', @Sand_);
@@ -1883,6 +1629,8 @@ End;
 Function Tinterpreter.Compile(SoureCode: String): boolean;
 Var
   s: String;
+  c: TCompiledCode;
+  i: integer;
 Begin
   result := false;
   // Lexer
@@ -1909,7 +1657,11 @@ Begin
     // den 1. Token einlesen.
     EatToken;
     // Aufruf des Generellen Einlesens von Code...
-    Compileh(-1);
+    c := Compileh(-1);
+    // Code außerhalb von Funktionen wird nie ausgeführt
+    For i := 0 To high(c) Do Begin
+      c[i].free;
+    End;
     // Erkennen des EOF
     If (faLowertoken <> 'endoffile') And (Not ferror) Then Abbruch('Error unknown identifer "' + Fatoken + '" at line : ' + inttostr(Fatokenline));
   End;
@@ -1928,12 +1680,12 @@ Var
   t: TCompiledToken;
   i, localbearbeitet: Integer;
   b, c, d: Boolean;
-  s: String;
+  v: PVariable;
 Begin
   b := True;
   setlength(Result, 0);
   While b Do Begin
-    b := False;
+    b := False; // True, sobald in diesem Durchlauf eine Anweisung gelesen wurde
     If Fatokenindex < high(Ftokens) Then Begin
       // Auslesen einer Zuweisung
       If Ftokens[Fatokenindex + 1].value = ':=' Then Begin
@@ -1942,8 +1694,9 @@ Begin
         result[high(result)] := EatZuweisung;
       End;
       // Auslesen eines Procedur Calls
-      If (Ftokens[Fatokenindex + 1].Value = '(') Or
-        (Ftokens[Fatokenindex + 1].Value = ';') Then Begin
+      If (Not b) And ((Ftokens[Fatokenindex + 1].Value = '(') Or
+        (Ftokens[Fatokenindex + 1].Value = ';') Or
+        (lowercase(Ftokens[Fatokenindex + 1].Value) = 'else')) Then Begin
         If isCallableProcedure(faLowertoken) Then Begin
           b := true;
           setlength(result, high(result) + 2);
@@ -1951,18 +1704,18 @@ Begin
         End;
       End;
     End;
-    If faLowertoken = 'while' Then Begin
+    If (Not b) And (faLowertoken = 'while') Then Begin
       b := True;
       t := EatWhile;
       setlength(result, high(result) + 2);
       result[high(result)] := t;
     End;
-    If faLowertoken = 'type' Then Begin
+    If (Not b) And (faLowertoken = 'type') Then Begin
       b := true;
       EatType;
     End;
     // For schleife
-    If faLowertoken = 'for' Then Begin
+    If (Not b) And (faLowertoken = 'for') Then Begin
       b := True;
       t := EatFor;
       setlength(result, high(result) + 2);
@@ -1970,7 +1723,7 @@ Begin
     End;
 
     // Parsen einer Funktion und allem was dazu gehört
-    If (faLowertoken = 'function') Or (faLowertoken = 'procedure') Then Begin
+    If (Not b) And ((faLowertoken = 'function') Or (faLowertoken = 'procedure')) Then Begin
       b := true;
       If (faLowertoken = 'function') Then Begin
         t := Eatfunction;
@@ -2011,9 +1764,10 @@ Begin
             // Zur Auflösung von Variablenzugehörigkeiten bei Function als Operator ..
             setlength(TProcedure(t).Inners, TProcedure(t).LocalVarcount);
             For i := 0 To TProcedure(t).LocalVarcount - 1 - localbearbeitet Do Begin
-              s := FVariables[high(FVariables) - TProcedure(t).LocalVarcount + 1 + i + localbearbeitet]^.Name;
-              TProcedure(t).Inners[i + localbearbeitet].Name := copy(s, length(TProcedure(t).name) + 2, length(s));
-              TProcedure(t).Inners[i + localbearbeitet].Typ := FVariables[high(FVariables) - TProcedure(t).LocalVarcount + 1 + i + localbearbeitet]^.Typ;
+              v := FVariables[high(FVariables) - TProcedure(t).LocalVarcount + 1 + i + localbearbeitet];
+              TProcedure(t).Inners[i + localbearbeitet].Name := v^.Name;
+              TProcedure(t).Inners[i + localbearbeitet].Typ := v^.Typ;
+              TProcedure(t).Inners[i + localbearbeitet].RecordName := v^.RecordName;
             End;
             localbearbeitet := TProcedure(t).LocalVarcount;
           End;
@@ -2029,7 +1783,7 @@ Begin
       eat(';');
     End;
     // Parsen von if
-    If faLowertoken = 'if' Then Begin
+    If (Not b) And (faLowertoken = 'if') Then Begin
       b := True;
       t := EatIFConstruct;
       setlength(result, high(result) + 2);
@@ -2160,14 +1914,11 @@ Begin
   End;
   // Lesen des Types
   If eat(':') Then Begin
+    rescount := length(FVariables);
     For i := 0 To high(names) Do Begin
-      Case AppendVariable(names[i], faLowertoken) Of
-        vtfield: rescount := rescount + FVariables[high(FVariables)]^.RecordFieldIndex + 1 + 1; // Die Anzahl der Felder müssen mit gezählt werden
-      Else Begin
-          rescount := rescount + 1;
-        End;
-      End;
+      AppendVariable(names[i], faLowertoken);
     End;
+    rescount := length(FVariables) - rescount; // Bei Records werden die Felder mit gezählt
     eattoken;
   End;
   result := rescount;
@@ -2281,8 +2032,12 @@ Begin
         varlist[i].Value := FVariables[i];
        End;//*)
     i := Fatokenindex;
+    If i > high(Ftokens) Then Begin
+      Abbruch('Error could not resolve the expression at line : ' + inttostr(FatokenLine));
+      exit;
+    End;
     j := 0;
-    setlength(data, high(Ftokens) - i); // Irgend eine Großen wert der garantiert immer reicht
+    setlength(data, length(Ftokens) - i); // Irgend eine Großen wert der garantiert immer reicht
     b := True;
     klammerC := 0; // Das zählen der Klammern verhindert , das wenn Abbruchtoken = ')' ist nicht innnerhalb von Klammerungen abgebrochen wird !!
     While (b Or (klammerC <> 0)) And (Not ferror) Do Begin
@@ -2343,6 +2098,10 @@ Begin
           data[j].Line := ftokens[i].Line;
           inc(j);
           // Parsen der Übergabeparameter
+          If (rpc > 0) And ((i + 1 > high(Ftokens)) Or (Ftokens[i + 1].value <> '(')) Then Begin
+            Abbruch('Error expected "(" after "' + Ftokens[i].value + '" at line : ' + inttostr(ftokens[i].Line + 1));
+            exit;
+          End;
           inc(i, 2); // Wir überspringen den Funktionsnamentoken und die Klammer
           For k := 0 To rpc - 1 Do Begin
             Fatokenindex := i;
@@ -2426,7 +2185,11 @@ Begin
             data[j].Line := ftokens[i].Line;
             inc(j);
             // Parsen der Übergabeparameter
-            inc(i, 2); // Wir überspringen den Funktionsnamentoken und die Klammer
+            If (rpc > 0) And ((i + 1 > high(Ftokens)) Or (Ftokens[i + 1].value <> '(')) Then Begin
+            Abbruch('Error expected "(" after "' + Ftokens[i].value + '" at line : ' + inttostr(ftokens[i].Line + 1));
+            exit;
+          End;
+          inc(i, 2); // Wir überspringen den Funktionsnamentoken und die Klammer
             For k := 0 To rpc - 1 Do Begin
               Fatokenindex := i;
               //If k < f.ParamVarcount - 1 Then Begin
@@ -2492,6 +2255,7 @@ Begin
         setlength(data, j);
         Try
           result := solver.Parse(data, varlist);
+          If Not assigned(result) Then Raise exception.create('invalid brackets');
         Except
           abbruch('Error could not resolve the expression at line : ' + inttostr(FatokenLine));
           result := Nil;
@@ -2586,7 +2350,7 @@ Function Tinterpreter.EatCall: TCall;
 Var
   e: PExternalCall;
   paramcnt: Integer;
-  i: Integer;
+  i, j: Integer;
 Begin
   //  Dec(Fatokenindex);
   //  result := EatFunProc(TCall) As TCall;
@@ -2600,7 +2364,9 @@ Begin
   // 1. bereits Implementierte Funktionen / Proceduren ?
   For i := 0 To high(FFunctionlist) Do
     If FFunctionlist[i].Name = faLowertoken Then Begin
-      paramcnt := length(FFunctionlist[i].Params);
+      paramcnt := 0;
+      For j := 0 To high(FFunctionlist[i].Params) Do
+        If FFunctionlist[i].Params[j].Typ <> vtfieldelement Then inc(paramcnt); // Die Felder eines Records sind keine eigenen Parameter
       break;
     End;
   // Extern Definierte Funktionen / Proceduren ?
@@ -2615,6 +2381,7 @@ Begin
     If e = Nil Then Begin
       Abbruch('Error unknown identifer "' + Fatoken + '" at line : ' + inttostr(Fatokenline));
       result.free;
+      result := Nil;
       exit;
     End;
     paramcnt := length(e^.Params);
@@ -2636,6 +2403,7 @@ Begin
       End;
       If ferror Then Begin
         result.free;
+        result := Nil;
         exit;
       End;
     End;
@@ -2643,7 +2411,8 @@ Begin
       eat(')');
     End;
   End;
-  eat(';');
+  If faLowertoken <> 'else' Then
+    eat(';');
 End;
 
 Procedure Tinterpreter.EatType;
@@ -2683,6 +2452,10 @@ Begin
     While (faLowertoken <> 'end') And (Not ferror) Do Begin
       setlength(fn, 0);
       While (faLowertoken <> ':') And (Not ferror) Do Begin
+        If Not IsValidIdent(faLowertoken) Or (faLowertoken = 'endoffile') Then Begin
+          Abbruch('Error invalid identifier "' + fatoken + '" at line : ' + inttostr(FatokenLine));
+          break;
+        End;
         setlength(fn, high(fn) + 2);
         fn[high(fn)] := faLowertoken;
         EatToken();
@@ -2694,6 +2467,10 @@ Begin
       eat(';');
       If Not ferror Then Begin
         If high(fn) = -1 Then Abbruch('No variable names found.');
+        If StrToVarType(ft) = vtfield Then Begin
+          Abbruch('Error unknown type "' + ft + '" for a field of record "' + RecordName + '"');
+          setlength(fn, 0);
+        End;
         For i := 0 To high(fn) Do Begin
           If Not FRecords[high(FRecords)].AddField(fn[i], StrToVarType(ft)) Then Begin
             Abbruch('Could not add field "' + fn[i] + '" of type "' + ft + '" to record "' + RecordName + '"');
@@ -2749,6 +2526,35 @@ Begin
   End;
 End;
 
+Procedure Tinterpreter.CheckLoop;
+Var
+  Cancel: Boolean;
+Begin
+  If assigned(fOnLoop) Then Begin
+    Cancel := false;
+    fOnLoop(self, Cancel);
+    If Cancel Then Raise Exception.Create('Canceled by user.');
+  End;
+End;
+
+Procedure Tinterpreter.CheckStack;
+Var
+  bottom: Pointer;
+{$IFDEF Windows}
+  info: TMemoryBasicInformation;
+{$ENDIF}
+Begin
+  // Eine Endlose Rekursion würde sonst das ganze Programm beenden
+  bottom := StackBottom;
+{$IFDEF Windows}
+  // StackBottom ist hier nur für den Hauptthread richtig
+  If VirtualQuery(sptr, @info, sizeof(info)) = sizeof(info) Then bottom := info.AllocationBase;
+{$ENDIF}
+  If (sptr > bottom) And (sptr - bottom < 128 * 1024) Then Begin
+    Raise Exception.Create('Error, stack overflow (endless recursion ?)');
+  End;
+End;
+
 Function Tinterpreter.CallFunction(Functionname: String; Parameter: TSringArray
   ): String;
 Var
@@ -2761,6 +2567,7 @@ Var
   n: TName;
 Begin
   result := '';
+  Functionname := lowercase(Functionname);
   // Aufruf einer Externen Funktion / Procedur
   For i := 0 To high(fExternalProcedures) Do Begin
     If fExternalProcedures[i].Name = Functionname Then Begin
@@ -2770,7 +2577,6 @@ Begin
   End;
   // Suchen der Funktion
   f := Nil;
-  Functionname := lowercase(Functionname);
   For i := 0 To high(FFunctionlist) Do
     If FFunctionlist[i].Name = Functionname Then Begin
       f := FFunctionlist[i];
@@ -2779,148 +2585,140 @@ Begin
   If Not assigned(f) Then Begin
     Raise Exception.Create('No implementation for: ' + Functionname);
   End;
-  // Alle Lokalen Variablen auf den Stack legen
+  CheckStack;
   os := high(FVariables) + 1;
-  setlength(FVariables, high(FVariables) + 1 + f.LocalVarcount);
-  For i := 0 To f.LocalVarcount - 1 Do Begin
-    new(FVariables[i + os]);
-    FVariables[i + os]^.Funktionsaufrufzeiger := False;
-    setlength(FVariables[i + os]^.uebergabeparameter, 0);
-    FVariables[i + os]^.Name := f.Inners[i].Name;
-    FVariables[i + os]^.Typ := f.Inners[i].Typ;
-    FVariables[i + os]^.Value := 0;
-    Case FVariables[i + os]^.Typ Of // Vor Initialisieren der Lokalen Variablen, sollten es Pointerdaten sein ;)
-      vtfloat: Begin
-          new(pS);
-          ps^ := 0.0;
-          FVariables[i + os]^.Value := PtrToPtrInt(ps);
-        End;
-      vtString: Begin
-          new(pStr);
-          pstr^ := '';
-          FVariables[i + os]^.Value := PtrToPtrInt(pstr);
-        End;
-      vtfield: Begin
-          FVariables[i + os]^.Value := PtrToPtrInt(TRecord.Create);
-        End;
-    End;
-    FVariables[i + os]^.Line := -1;
-  End;
-  // Alle parameter auf den Stack legen
-  j := 0;
-  For i := 0 To f.ParamVarcount - 1 Do Begin
-    Case f.Params[i].Typ Of
-      vtint, vtbool: Begin
-          If j >= length(Parameter) Then Begin
-            Raise Exception.Create('Error invalid number of parameters for function: ' + f.Name);
+  Try
+    // Alle Lokalen Variablen auf den Stack legen
+    For i := 0 To f.LocalVarcount - 1 Do Begin
+      n.line := -1;
+      n.value := f.Inners[i].Name;
+      Case f.Inners[i].Typ Of
+        vtfield: AppendVariable(n, f.Inners[i].RecordName);
+        vtfieldelement: Begin
+            // Nichts, die Felder legt der Record schon an
           End;
-          n.line := -1;
-          n.value := f.Params[i].Name;
-          AppendVariable(n, VarTypeToStr(f.Params[i].Typ));
-          FVariables[high(FVariables)]^.value := StringToType(Parameter[j], f.Params[i].Typ, f.Params[i].RecordName);
-          inc(j);
+      Else Begin
+          AppendVariable(n, VarTypeToStr(f.Inners[i].Typ));
         End;
-      vtfloat: Begin
-          If j >= length(Parameter) Then Begin
-            Raise Exception.Create('Error invalid number of parameters for function: ' + f.Name);
-          End;
-          n.line := -1;
-          n.value := f.Params[i].Name;
-          AppendVariable(n, VarTypeToStr(f.Params[i].Typ));
-          ps := PtrIntToPtr(StringToType(Parameter[j], f.Params[i].Typ, f.Params[i].RecordName));
-          ps2 := PtrIntToPtr(FVariables[high(FVariables)]^.value);
-          ps2^ := ps^;
-          Dispose(ps);
-          inc(j);
-        End;
-      vtString: Begin
-          If j >= length(Parameter) Then Begin
-            Raise Exception.Create('Error invalid number of parameters for function: ' + f.Name);
-          End;
-          n.line := -1;
-          n.value := f.Params[i].Name;
-          AppendVariable(n, VarTypeToStr(f.Params[i].Typ));
-          pStr := PtrIntToPtr(StringToType(Parameter[j], f.Params[i].Typ, f.Params[i].RecordName));
-          pStr2 := PtrIntToPtr(FVariables[high(FVariables)]^.value);
-          pStr2^ := pStr^;
-          Dispose(pStr);
-          inc(j);
-        End;
-      vtfield: Begin
-          If j >= length(Parameter) Then Begin
-            Raise Exception.Create('Error invalid number of parameters for function: ' + f.Name);
-          End;
-          n.line := -1;
-          n.value := f.Params[i].Name;
-          AppendVariable(n, f.Params[i].RecordName);
-          r := TRecord(PtrIntToPtr(StringToType(Parameter[j], f.Params[i].Typ, f.Params[i].RecordName)));
-          r2 := TRecord(PtrIntToPtr(FVariables[high(FVariables)]^.value));
-          r2.CopyValuesFrom(r);
-          r.free;
-          inc(j);
-        End;
-      vtfieldelement: Begin
-          // Nichts das macht pixel schon ...
-        End;
-    End;
-  End;
-  If j <> length(Parameter) Then Begin
-    Raise Exception.Create('Error invalid number of parameters for function: ' + f.Name);
-  End;
-  // Die Result Variable auf den Stack legen
-  If f Is TFunction Then Begin
-    fun := f As TFunction;
-    n.line := -1;
-    n.value := 'result';
-    vi := length(FVariables);
-    If fun.Result_.Typ = vtfield Then Begin
-      AppendVariable(n, fun.Result_.RecordName);
-    End
-    Else Begin
-      AppendVariable(n, VarTypeToStr(fun.Result_.Typ));
-    End;
-  End;
-  // Aufruf der Eigentlichen Function
-  //PlottAllVariables('functioncall');
-  f.execute;
-  // Ausgabe des Ergebnisses
-  If f Is TFunction Then Begin
-    Case fun.Result_.Typ Of
-      vtbool: Begin
-          If FVariables[vi]^.Value = 0 Then
-            result := 'false'
-          Else
-            result := 'true';
-        End;
-      vtint: Begin
-          result := inttostr(FVariables[vi]^.Value);
-        End;
-      vtfloat: Begin
-          ps := PtrIntToPtr(FVariables[vi]^.Value);
-          result := floattostr(ps^, forma);
-        End;
-      vtString: Begin
-          pStr := PtrIntToPtr(FVariables[vi]^.Value);
-          result := pStr^;
-        End;
-      vtfield: Begin
-          r := TRecord(PtrIntToPtr(FVariables[vi]^.Value));
-          result := r.ValuesToString;
-        End
-    Else Begin
-        Raise exception.create('Missing implementation for result type "Tinterpreter.CallFunction"');
       End;
     End;
-  End
-  Else Begin
-    // Es wurde eine Procedure Aufgerufen, die hat natürlich keinen Result
-    result := '';
+    // Alle parameter auf den Stack legen
+    j := 0;
+    For i := 0 To f.ParamVarcount - 1 Do Begin
+      Case f.Params[i].Typ Of
+        vtint, vtbool: Begin
+            If j >= length(Parameter) Then Begin
+              Raise Exception.Create('Error invalid number of parameters for function: ' + f.Name);
+            End;
+            n.line := -1;
+            n.value := f.Params[i].Name;
+            AppendVariable(n, VarTypeToStr(f.Params[i].Typ));
+            FVariables[high(FVariables)]^.value := StringToType(Parameter[j], f.Params[i].Typ, f.Params[i].RecordName);
+            inc(j);
+          End;
+        vtfloat: Begin
+            If j >= length(Parameter) Then Begin
+              Raise Exception.Create('Error invalid number of parameters for function: ' + f.Name);
+            End;
+            n.line := -1;
+            n.value := f.Params[i].Name;
+            AppendVariable(n, VarTypeToStr(f.Params[i].Typ));
+            ps := PtrIntToPtr(StringToType(Parameter[j], f.Params[i].Typ, f.Params[i].RecordName));
+            ps2 := PtrIntToPtr(FVariables[high(FVariables)]^.value);
+            ps2^ := ps^;
+            Dispose(ps);
+            inc(j);
+          End;
+        vtString: Begin
+            If j >= length(Parameter) Then Begin
+              Raise Exception.Create('Error invalid number of parameters for function: ' + f.Name);
+            End;
+            n.line := -1;
+            n.value := f.Params[i].Name;
+            AppendVariable(n, VarTypeToStr(f.Params[i].Typ));
+            pStr := PtrIntToPtr(StringToType(Parameter[j], f.Params[i].Typ, f.Params[i].RecordName));
+            pStr2 := PtrIntToPtr(FVariables[high(FVariables)]^.value);
+            pStr2^ := pStr^;
+            Dispose(pStr);
+            inc(j);
+          End;
+        vtfield: Begin
+            If j >= length(Parameter) Then Begin
+              Raise Exception.Create('Error invalid number of parameters for function: ' + f.Name);
+            End;
+            n.line := -1;
+            n.value := f.Params[i].Name;
+            AppendVariable(n, f.Params[i].RecordName);
+            r := TRecord(PtrIntToPtr(StringToType(Parameter[j], f.Params[i].Typ, f.Params[i].RecordName)));
+            r2 := TRecord(PtrIntToPtr(FVariables[high(FVariables)]^.value));
+            r2.CopyValuesFrom(r);
+            r.free;
+            inc(j);
+          End;
+        vtfieldelement: Begin
+            // Nichts das macht pixel schon ...
+          End;
+      End;
+    End;
+    If j <> length(Parameter) Then Begin
+      Raise Exception.Create('Error invalid number of parameters for function: ' + f.Name);
+    End;
+    // Die Result Variable auf den Stack legen
+    If f Is TFunction Then Begin
+      fun := f As TFunction;
+      n.line := -1;
+      n.value := 'result';
+      vi := length(FVariables);
+      If fun.Result_.Typ = vtfield Then Begin
+        AppendVariable(n, fun.Result_.RecordName);
+      End
+      Else Begin
+        AppendVariable(n, VarTypeToStr(fun.Result_.Typ));
+      End;
+    End;
+    // Aufruf der Eigentlichen Function
+    //PlottAllVariables('functioncall');
+    f.execute;
+    // Ausgabe des Ergebnisses
+    If f Is TFunction Then Begin
+      Case fun.Result_.Typ Of
+        vtbool: Begin
+            If FVariables[vi]^.Value = 0 Then
+              result := 'false'
+            Else
+              result := 'true';
+          End;
+        vtint: Begin
+            result := inttostr(FVariables[vi]^.Value);
+          End;
+        vtfloat: Begin
+            ps := PtrIntToPtr(FVariables[vi]^.Value);
+            result := floattostr(ps^, forma);
+          End;
+        vtString: Begin
+            pStr := PtrIntToPtr(FVariables[vi]^.Value);
+            result := pStr^;
+          End;
+        vtfield: Begin
+            r := TRecord(PtrIntToPtr(FVariables[vi]^.Value));
+            result := r.ValuesToString;
+          End
+      Else Begin
+          Raise exception.create('Missing implementation for result type "Tinterpreter.CallFunction"');
+        End;
+      End;
+    End
+    Else Begin
+      // Es wurde eine Procedure Aufgerufen, die hat natürlich keinen Result
+      result := '';
+    End;
+  Finally
+    // Freigabe des "Stack" speichers, auch dann wenn der Code eine Exception geworfen hat
+    For i := os To high(FVariables) Do Begin
+      DisposeVariable(FVariables[i]);
+    End;
+    setlength(FVariables, os);
   End;
-  // Freigabe des "Stack" speichers
-  For i := os To high(FVariables) Do Begin
-    DisposeVariable(FVariables[i]);
-  End;
-  setlength(FVariables, os);
 End;
 
 Function Tinterpreter.GetFunctionList: TStringArray;
@@ -2962,42 +2760,51 @@ Begin
   End;
 End;
 
-Procedure Tinterpreter.SetVar(Name: String; Value: PtrInt;
-  ValueType: TVariablenType; index: integer);
+Procedure Tinterpreter.SetVar(Name: String; Value: PtrInt; ValueType: TVariablenType);
 Var
   i: Integer;
-  s: Single;
-  ps: Psingle;
+  ziel: PPtrInt;
+  zielTyp: TVariablenType;
+  ps, ps2: Psingle;
   pstr, pstr2: ^String;
-  r, r2: TRecord;
 Begin
-  If (ValueType <> vtfield) And (ValueType <> vtString) Then Begin
-    s := PtrIntToSingle(value, ValueType, index);
-  End;
   For i := high(FVariables) Downto 0 Do
     If FVariables[i]^.Name = Name Then Begin
-      Case FVariables[i]^.Typ Of
+      ziel := @FVariables[i]^.Value;
+      zielTyp := FVariables[i]^.Typ;
+      If zielTyp = vtfieldelement Then Begin
+        With TRecord(PtrIntToPtr(FVariables[i]^.Value)).fFields[FVariables[i]^.RecordFieldIndex] Do Begin
+          ziel := @value;
+          zielTyp := Typ;
+        End;
+      End;
+      // Strings und Records können nur an ihresgleichen zugewiesen werden
+      If ((zielTyp In [vtString, vtfield]) Or (ValueType In [vtString, vtfield])) And (zielTyp <> ValueType) Then Begin
+        Raise exception.create('Error invalid type for assignment to "' + Name + '"');
+      End;
+      ps2 := PtrIntToPtr(value); // Nur gültig, wenn ValueType = vtfloat ist
+      Case zielTyp Of
         vtbool, vtint: Begin
-            // Todo: hier brüchte es evtl eine Typprüfung..
-            FVariables[i]^.Value := round(s);
+            If ValueType = vtfloat Then
+              ziel^ := round(ps2^)
+            Else
+              ziel^ := value;
+            If (zielTyp = vtbool) And (ziel^ <> 0) Then ziel^ := 1;
           End;
         vtfloat: Begin
-            ps := PtrIntToPtr(fVariables[i]^.Value);
-            ps^ := s;
+            ps := PtrIntToPtr(ziel^);
+            If ValueType = vtfloat Then
+              ps^ := ps2^
+            Else
+              ps^ := value;
           End;
         vtString: Begin
             pstr2 := PtrIntToPtr(value);
-            pstr := PtrIntToPtr(fVariables[i]^.Value);
+            pstr := PtrIntToPtr(ziel^);
             pstr^ := pstr2^;
           End;
         vtfield: Begin
-            r := TRecord(PtrIntToPtr(fVariables[i]^.Value));
-            r2 := TRecord(PtrIntToPtr(Value));
-            r.CopyValuesFrom(r2);
-          End;
-        vtfieldelement: Begin
-            r := TRecord(PtrIntToPtr(fVariables[i]^.Value));
-            r.SetFieldValueBySingle(fVariables[i]^.RecordFieldIndex, s);
+            TRecord(PtrIntToPtr(ziel^)).CopyValuesFrom(TRecord(PtrIntToPtr(Value)));
           End;
       End;
       break;
@@ -3080,7 +2887,7 @@ Begin
         FVariables[index]^.Value := PtrToPtrInt(pstr);
         FVariables[index]^.RecordName := '';
         FVariables[index]^.RecordFieldIndex := 0;
-        result := vtfloat;
+        result := vtString;
       End;
   Else Begin
       For i := 0 To high(FRecords) Do Begin
@@ -3109,9 +2916,9 @@ Begin
             FVariables[index + j]^.RecordFieldIndex := j;
             FVariables[index + j]^.RecordName := r.Name;
           End;
+          result := vtfield;
+          exit;
         End;
-        result := vtfield;
-        exit;
       End;
     End;
     setlength(FVariables, high(FVariables)); // Das fälschlicherweise angefügte Element wieder löschen
@@ -3201,9 +3008,9 @@ Begin
     result := TForDownLoop.create(self);
     eat('downto');
   End;
+  result.Laufvariable := l;
+  result.von := p;
   If Not ferror Then Begin
-    result.Laufvariable := l;
-    result.von := p;
     result.bis := EatAusdruck(['do']);
     eat('do');
     result.InnerCode := EatInner;
@@ -3265,27 +3072,15 @@ End;
 
 Procedure TIfConstruct.Execute;
 Var
-  dummy: Boolean;
-  p: PVariable;
   i: Integer;
-  v: Integer;
 Begin
-  p := fowner.solver.Calc(Bedingung, dummy);
-  // Eigentlich müsste V genau wie bei TAssignment freigegeben werden
-  // Das V aber immer vom Typ Bool ist, bleibt uns das hier erspart :-)
-  v := fowner.ResolveValue(p);
-  If v = 0 Then Begin
+  If fowner.CalcToInt(Bedingung, 'if') = 0 Then Begin
     For i := 0 To high(falseCode) Do
       falseCode[i].execute;
   End
   Else Begin
     For i := 0 To high(TrueCode) Do
       TrueCode[i].execute;
-  End;
-  If Not dummy Then Begin
-    For i := 0 To High(p^.uebergabeparameter) Do
-      fowner.Solver.FreeCalcTree(p^.uebergabeparameter[i]);
-    fowner.DisposeVariable(p);
   End;
 End;
 
@@ -3305,26 +3100,22 @@ End;
 
 Procedure TAssignment.Execute;
 Var
-  p, pv: PVariable;
+  p: PVariable;
   dummy: Boolean;
   w: PtrInt;
 Begin
   p := fowner.solver.calc(Ausdruck, dummy);
-  w := fowner.ResolveValue(p);
-  fowner.SetVar(Ziel, w, p^.Typ, p^.RecordFieldIndex);
-  If p^.Funktionsaufrufzeiger Then Begin
-    // Bei Funktionszeigern, muss w korrekt wieder Freigegeben werden
-    // Da w aber nicht in der PVariable Datenstruktur vorliegt muss diese
-    // Erst Künstlich geschaffen werden, auf diese Art und weise kann
-    // dann wieder DisposeVariable verwendet werden, ohne das hier ein
-    // sonderfall entsteht.
-    new(pv);
-    pv^.Typ := p^.Typ;
-    pv^.Value := w;
-    fowner.DisposeVariable(pv);
-  End;
-  If Not dummy Then Begin
-    fowner.DisposeVariable(p);
+  Try
+    w := fowner.ResolveValue(p);
+    Try
+      fowner.SetVar(Ziel, w, fowner.TypeOfValue(p));
+    Finally
+      fowner.FreeResolvedValue(p, w);
+    End;
+  Finally
+    If Not dummy Then Begin
+      fowner.DisposeVariable(p);
+    End;
   End;
 End;
 
@@ -3354,28 +3145,16 @@ End;
 
 Procedure TForLoop.Execute;
 Var
-  p1, p2: PVariable;
-  d1, d2: Boolean;
-  w1, w2, i, j: Integer;
+  w1, w2, i: PtrInt;
+  j: Integer;
 Begin
-  d1 := true;
-  d2 := true;
-  p1 := fowner.solver.calc(von, d1);
-  w1 := fowner.ResolveValue(p1);
-  p2 := fowner.solver.calc(bis, d2);
-  w2 := fowner.ResolveValue(p2);
-  // Eigentlich müssten w1 und w2 genau wie bei TAssignment freigegeben werden
-  // Das w1 und w2 aber immer vom Typ Integer sind, bleibt uns das hier erspart :-)
+  w1 := fowner.CalcToInt(von, 'for');
+  w2 := fowner.CalcToInt(bis, 'for');
   For i := w1 To w2 Do Begin
-    fowner.SetVar(Laufvariable, i, vtint, 0);
+    fowner.CheckLoop;
+    fowner.SetVar(Laufvariable, i, vtint);
     For j := 0 To high(innercode) Do
       innercode[j].execute;
-  End;
-  If Not d1 Then Begin
-    fowner.DisposeVariable(p1);
-  End;
-  If Not d2 Then Begin
-    fowner.DisposeVariable(p2);
   End;
 End;
 
@@ -3383,28 +3162,16 @@ End;
 
 Procedure TForDownLoop.Execute;
 Var
-  p1, p2: PVariable;
-  d1, d2: Boolean;
-  w1, w2, i, j: Integer;
+  w1, w2, i: PtrInt;
+  j: Integer;
 Begin
-  d1 := True;
-  d2 := True;
-  p1 := fowner.solver.calc(von, d1);
-  w1 := fowner.ResolveValue(p1);
-  p2 := fowner.solver.calc(bis, d2);
-  w2 := fowner.ResolveValue(p2);
-  // Eigentlich müssten w1 und w2 genau wie bei TAssignment freigegeben werden
-  // Das w1 und w2 aber immer vom Typ Integer sind, bleibt uns das hier erspart :-)
+  w1 := fowner.CalcToInt(von, 'for');
+  w2 := fowner.CalcToInt(bis, 'for');
   For i := w1 Downto w2 Do Begin
-    fowner.SetVar(Laufvariable, i, vtint, 0);
+    fowner.CheckLoop;
+    fowner.SetVar(Laufvariable, i, vtint);
     For j := 0 To high(innercode) Do
       innercode[j].execute;
-  End;
-  If Not d1 Then Begin
-    fowner.DisposeVariable(p1);
-  End;
-  If Not d2 Then Begin
-    fowner.DisposeVariable(p2);
   End;
 End;
 
@@ -3431,30 +3198,12 @@ End;
 
 Procedure TWhile.Execute;
 Var
-  bed: PVariable;
-  w, i: Integer;
-  d: Boolean;
+  i: Integer;
 Begin
-  // Abprüfen der Bedingung
-  bed := fowner.solver.calc(Bedingung, d);
-  w := fowner.ResolveValue(bed);
-  // Eigentlich müsste V genau wie bei TAssignment freigegeben werden
-  // Das V aber immer vom Typ Bool ist, bleibt uns das hier erspart :-)
-  If Not d Then Begin
-    fowner.DisposeVariable(bed);
-  End;
-  // Das eigentliche Ausführen der While Schleife
-  While w <> 0 Do Begin
+  While fowner.CalcToInt(Bedingung, 'while') <> 0 Do Begin
+    fowner.CheckLoop;
     For i := 0 To high(innercode) Do
       innercode[i].execute;
-    // Abprüfen der Bedingung
-    bed := fowner.solver.calc(Bedingung, d);
-    w := fowner.ResolveValue(bed);
-    // Eigentlich müsste V genau wie bei TAssignment freigegeben werden
-    // Das V aber immer vom Typ Bool ist, bleibt uns das hier erspart :-)
-    If Not d Then Begin
-      fowner.DisposeVariable(bed);
-    End;
   End;
 End;
 
@@ -3490,6 +3239,7 @@ Initialization
   unc.DellEmptyLines := true;
   unc.ExtraCharLine := '~';
   unc.NumberLines := True;
+  unc.StringLiteral := '''';
   unc.AddRule('//', '', true);
   unc.AddRule('(*', '*)', false);
   unc.AddRule('{', '}', false);
