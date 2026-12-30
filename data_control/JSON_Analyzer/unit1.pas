@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* JSON-Analyser                                                   ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.06                                                         *)
+(* Version     : 0.07                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -32,6 +32,7 @@
 (*                      Kommentare                                            *)
 (*               0.06 - Memo -> Synedit + highlighter von                     *)
 (*                       https://github.com/varianus/ovotext                  *)
+(*               0.07 - Fix AV in Findpath on invalid JSON                    *)
 (*                                                                            *)
 (******************************************************************************)
 Unit Unit1;
@@ -129,6 +130,7 @@ Begin
   Except
     On av: Exception Do Begin
       showmessage(av.Message);
+      jo := Nil;
     End;
   End;
   p.free;
@@ -160,7 +162,7 @@ Procedure TForm1.FormCreate(Sender: TObject);
 Var
   highlighter: TSynJSONSyn;
 Begin
-  caption := 'JSON-Class Analyzer ver. 0.06';
+  caption := 'JSON-Class Analyzer ver. 0.07';
   Application.Title := caption;
 
   ComboBox1.items.add('User:info.Username');
