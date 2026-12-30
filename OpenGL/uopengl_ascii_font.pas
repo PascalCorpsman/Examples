@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uOpenGL_ASCII_Font.pas                                          ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.08                                                         *)
+(* Version     : 0.09                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -33,6 +33,10 @@
 (*               0.06 - Umstellen auf Abgeleitet von TOpenGL_Font             *)
 (*               0.07 - TOpenGL_ASCII_BIG_Font = font mit Hintergrund         *)
 (*               0.08 - Render via Shader as default                          *)
+(*               0.09 - FIX: TextWidth of texts with CRLF                     *)
+(*                      FIX: RenderTextToRect with empty text                 *)
+(*                      FIX: BIG_Font hidden by a quad with the same depth    *)
+(*                      FIX: respect Depth in legacy mode                     *)
 (*                                                                            *)
 (******************************************************************************)
 (*                                                                            *)
@@ -353,7 +357,7 @@ Begin
   End;
   glGetFloatv(GL_CURRENT_COLOR, @currentColor);
   glPushMatrix();
-  glTranslatef(x, y, 0);
+  glTranslatef(x, y, Depth);
   glColor3fv(@fColor);
   sc := (fsize / fCharheight);
   glScalef(sc, sc, sc); // So Skallieren, dass die Schrift die Gewünschte Pixelzahl hat.
@@ -541,6 +545,7 @@ Begin
   h := rect.Bottom - rect.Top;
   th := TextHeight(Text);
   tw := TextWidth(Text);
+  If (tw = 0) Or (th = 0) Then exit; // Nichts zu rendern
   s := Size;
   // 2. Berechnen der "Notwendigen" Scallierung
   If w / tw > h / th Then Begin
@@ -569,14 +574,17 @@ Function TOpenGL_ASCII_Font.TextWidth(Text: String): single;
 Const
 {$IFDEF Windows}
   c = #13;
+  ignore = #10;
 {$ELSE}
   c = #10;
+  ignore = #13;
 {$ENDIF}
 
 Var
   j: integer;
 Begin
   text := ConvertEncoding(text, EncodingUTF8, 'iso88591');
+  text := StringReplace(text, ignore, '', [rfReplaceAll]); // Wird von Textout auch nicht gerendert
   j := 0;
   While pos(c, text) <> 0 Do Begin
     j := max(j, pos(c, text) - 1);
@@ -726,6 +734,10 @@ Begin
 End;
 
 Procedure TOpenGL_ASCII_BIG_Font.Textout(x, y: Integer; Depth: Single; Text: String);
+{$IFNDEF LEGACYMODE}
+Var
+  DepthMask: GLboolean;
+{$ENDIF}
 Begin
 {$IFDEF LEGACYMODE}
   glPushMatrix;
@@ -734,10 +746,11 @@ Begin
   font1.Textout(x, y, depth, text);
   glPopMatrix;
 {$ELSE}
-  glDepthMask(GL_FALSE);
+  glGetBooleanv(GL_DEPTH_WRITEMASK, @DepthMask);
+  glDepthMask(GL_FALSE); // Font2 schreibt keine Tiefe -> Font1 kann in der selben Tiefe gerendert werden
   font2.Textout(x, y, depth, text);
-  glDepthMask(GL_TRUE);
-  font1.Textout(x, y, depth - 0.001, text);
+  glDepthMask(DepthMask);
+  font1.Textout(x, y, depth, text);
 {$ENDIF}
 End;
 
@@ -762,6 +775,10 @@ Begin
 End;
 
 Procedure TOpenGL_ASCII_BIG_Font.RenderTextToRect(rect: TRect; Depth: Single; Text: String);
+{$IFNDEF LEGACYMODE}
+Var
+  DepthMask: GLboolean;
+{$ENDIF}
 Begin
 {$IFDEF LEGACYMODE}
   glPushMatrix;
@@ -770,10 +787,11 @@ Begin
   font1.RenderTextToRect(rect, depth, text);
   glPopMatrix;
 {$ELSE}
+  glGetBooleanv(GL_DEPTH_WRITEMASK, @DepthMask);
   glDepthMask(GL_FALSE);
   font2.RenderTextToRect(rect, depth, text);
-  glDepthMask(GL_TRUE);
-  font1.RenderTextToRect(rect, depth - 0.001, text);
+  glDepthMask(DepthMask);
+  font1.RenderTextToRect(rect, depth, text);
 {$ENDIF}
 End;
 
