@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uuart_deprecated                                                31.03.2012 *)
 (*                                                                            *)
-(* Version     : 0.08                                                         *)
+(* Version     : 0.09                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -33,6 +33,8 @@
 (*               0.06 - Added GetSerialPortNames for Linux                    *)
 (*               0.07 - Added Stoppbit forwarding from synaser                *)
 (*               0.08 - Added Purge                                           *)
+(*               0.09 - FIX: WaitingData and Flush ignored bytes that are     *)
+(*                      already in the buffer of synaser                      *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uuart_deprecated;
@@ -332,17 +334,17 @@ End;
 Function TUart.WaitingData(): integer;
 Begin
   result := 0;
-  If assigned(fserial) Then result := fserial.WaitingData;
+  If assigned(fserial) Then result := fserial.WaitingDataEx; // Also counts the bytes, that are already in the buffer of synaser
 End;
 
 Procedure TUart.Flush();
-Var
-  i: integer;
 Begin
   // Alles was Da ist Lesen und Wegschmeisen
   If assigned(fserial) Then Begin
-    For i := 0 To fserial.WaitingData - 1 Do
+    While fserial.WaitingDataEx > 0 Do Begin
       fserial.RecvByte(0);
+      If fserial.LastError <> 0 Then break;
+    End;
   End;
 End;
 
