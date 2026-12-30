@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* Send_get_file demo                                              ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.08                                                         *)
+(* Version     : 0.09                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -32,6 +32,18 @@
 (*                      Neues Feature : Detailreichere Fortschrittsanzeige    *)
 (*                                      (immer eine Nachkomma Einheit mit)    *)
 (*               0.08 - publish reenable SSL - Linux Only                     *)
+(*               0.09 - FIX: compile error on Linux, use the SSL settings for *)
+(*                      the file transfer                                     *)
+(*                      FIX: access violation, if the SSL method was changed  *)
+(*                      FIX: empty files, already complete files on           *)
+(*                      "continue" and a canceled save dialog blocked the     *)
+(*                      transfer                                              *)
+(*                      FIX: abort of a running transfer on both sides        *)
+(*                      FIX: remove path from the received filename           *)
+(*                      FIX: application did hang, if the connection was      *)
+(*                      closed while a dialog was open or data was sent       *)
+(*                      FIX: remaining time between 25 and 60 sec / min was   *)
+(*                      shown as days                                         *)
 (*                                                                            *)
 (*                                                                            *)
 (*                                                                            *)
@@ -141,6 +153,20 @@ Type
     Procedure Timer1Timer(Sender: TObject);
   private
     { private declarations }
+    fInfoText: String; // Siehe ShowInfo
+    fAskingForFile: Boolean; // True, solange die Dialoge von AskForFile offen sind
+    fInLNetEvent: Boolean; // True, solange UpdateGui aus einem L-net Ereignis heraus läuft
+    fDisconnectRequest: Boolean; // True, wenn der Benutzer währenddessen die Verbindung getrennt hat
+    Procedure UpdateGui; // Application.ProcessMessages während einer laufenden Übertragung
+    Procedure DoDisconnect(Data: PtrInt);
+    Procedure ShowInfo(Const aText: String); // ShowMessage, aber erst nach dem L-net Ereignis
+    Procedure DoShowInfo(Data: PtrInt);
+    Procedure AskForFile(Data: PtrInt); // Fragt den Benutzer wohin die angebotene Datei soll und antwortet dem Sender
+    Procedure ResetTransfer; // Bricht eine evtl. laufende Übertragung ab
+    Procedure TransferFinished; // Die Datei wurde vollständig übertragen
+    Procedure ShowClientDisconnected;
+    Function SSLAvailable: Boolean;
+    Procedure ApplySSLSettings;
   public
     { public declarations }
   End;
@@ -156,6 +182,7 @@ Type
     Filename: String; // Dateiname, der zu sendenden / empfangenden Datei
     Filesize: int64; // Größe in Bytes der zu sendenden / empfangenden Datei
     Stream: TFileStream; // Filestream der zu sendenden / empfangenden Datei
+    Socket: TLSocket; // Die Verbindung, über welche die Datei übertragen wird
     LastTime: DWord; // Der Letzte Zeitpunkt an dem die Dateiübertragung an die LCL visualisiert wurde
     LastPos: int64; // Die File Position am Letzten Zeitpunkt an dem die Dateiübertragung an die LCL visualisiert wurde
   End;
@@ -216,20 +243,23 @@ End;
 Function pretty(Value: int64): String;
 Var
   suf: String;
+  hours: Boolean;
 Begin
+  hours := false;
   // 15sec
   suf := 'sec';
   If Value > 60 Then Begin
     // 10min 42sec
     suf := 'min ' + inttostr(value Mod 60) + 'sec';
     Value := Value Div 60;
+    If Value > 60 Then Begin
+      // 2h 30m
+      suf := 'h ' + inttostr(value Mod 60) + 'm';
+      Value := Value Div 60;
+      hours := true;
+    End;
   End;
-  If Value > 60 Then Begin
-    // 2h 30m
-    suf := 'h ' + inttostr(value Mod 60) + 'm';
-    Value := Value Div 60;
-  End;
-  If Value > 24 Then Begin
+  If hours And (Value > 24) Then Begin
     If value Div 24 > 1 Then Begin
       // 2days 7h
       suf := 'days ' + inttostr(value Mod 24) + 'h';
@@ -248,28 +278,49 @@ End;
  *)
 
 Procedure Get_Next_Chunk();
+Var
+  Count: int64;
 Begin
   If Not assigned(TransmitFile.Stream) Then Begin
     exit;
   End;
   Transmitbuffer.Clear;
   Transmitbuffer.Position := 0;
-  If (TransmitFile.Stream.Position < TransmitFile.Stream.Size) Then Begin
-    If TransmitFile.Stream.Position + JunkSize <= TransmitFile.Stream.Size Then Begin
-      Transmitbuffer.CopyFrom(TransmitFile.Stream, JunkSize);
-    End
-    Else Begin
-      Transmitbuffer.CopyFrom(TransmitFile.Stream, TransmitFile.Stream.Size - TransmitFile.Stream.Position);
-    End;
-  End
-  Else Begin
+  // Nie mehr als die angekündigte Dateigröße senden, auch wenn die Datei inzwischen gewachsen ist
+  Count := TransmitFile.Stream.Size;
+  If Count > TransmitFile.Filesize Then Count := TransmitFile.Filesize;
+  Count := Count - TransmitFile.Stream.Position;
+  If Count > JunkSize Then Count := JunkSize;
+  If Count > 0 Then Begin // CopyFrom mit 0 würde die ganze Datei kopieren
+    Transmitbuffer.CopyFrom(TransmitFile.Stream, Count);
   End;
   Transmitbuffer.Position := 0;
 End;
 
+(*
+ * Der Dateiname kommt aus dem Netzwerk -> nur den reinen Namen verwenden, niemals einen Pfad
+ *)
+
+Function RemovePath(Const aFilename: String): String;
+Var
+  i: Integer;
+Begin
+  result := aFilename;
+  For i := length(result) Downto 1 Do Begin
+    If result[i] In ['/', '\'] Then Begin // Beides prüfen, der Sender kann ein anderes Betriebssystem haben
+      delete(result, 1, i);
+      break;
+    End;
+  End;
+  For i := 1 To length(result) Do Begin
+    If result[i] In [#0..#31, ':'] Then result[i] := '_';
+  End;
+  If (result = '') Or (result = '.') Or (result = '..') Then result := 'unknown';
+End;
+
 Procedure TForm1.FormCreate(Sender: TObject);
 Begin
-  Caption := 'Send Get File ver. 0.08, by Corpsman, support : www.Corpsman.de';
+  Caption := 'Send Get File ver. 0.09, by Corpsman, support : www.Corpsman.de';
   TForm(self).Constraints.MaxHeight := TForm(self).Height;
   TForm(self).Constraints.MinHeight := TForm(self).Height;
   TForm(self).Constraints.Maxwidth := TForm(self).Width;
@@ -294,19 +345,33 @@ Begin
   TransmitFile.Stream := Nil;
   TransmitFile.Filename := '';
   TransmitFile.Filesize := 0;
+  TransmitFile.Socket := Nil;
+  fInfoText := '';
+  fAskingForFile := false;
+  fInLNetEvent := false;
+  fDisconnectRequest := false;
 {$IFDEF Windows}
   GroupBox3.Enabled := false;
   label17.caption := 'No ssl support for Windows systems, sorry ..';
 {$ENDIF}
 {$IFDEF Linux}
-  InitSSLInterface;
-  LSSLSessionComponent1 := TLSSLSessionComponent.create(self);
-  LSSLSessionComponent1.Method := msTLS;
-  LSSLSessionComponent2 := TLSSLSessionComponent.create(self);
-  LSSLSessionComponent2.Method := msTLS;
-  LSSLSessionComponent2.SSLActive := False;
-  LHTTPClientComponent1.Session := LSSLSessionComponent2;
-  LTCPComponent1.Session;
+  LSSLSessionComponent1 := Nil;
+  LSSLSessionComponent2 := Nil;
+  Try
+    InitSSLInterface;
+    LSSLSessionComponent1 := TLSSLSessionComponent.create(self);
+    LSSLSessionComponent1.Method := msTLS;
+    LSSLSessionComponent2 := TLSSLSessionComponent.create(self);
+    LSSLSessionComponent2.Method := msTLS;
+    LSSLSessionComponent2.SSLActive := False;
+    LHTTPClientComponent1.Session := LSSLSessionComponent1;
+    LTCPComponent1.Session := LSSLSessionComponent2; // Wird über die Einstellungen in GroupBox3 gesteuert
+  Except
+    // Keine passende OpenSSL Version installiert, ohne SSL kann trotzdem übertragen werden
+    LSSLSessionComponent2 := Nil;
+    GroupBox3.Enabled := false;
+    label17.caption := 'No ssl library found.';
+  End;
 {$ENDIF}
 End;
 
@@ -338,7 +403,7 @@ End;
 Procedure TForm1.LTCPComponent1Accept(aSocket: TLSocket);
 Begin
   label10.Caption := 'Client connected';
-  button7.Enabled := True;
+  button7.Enabled := Not assigned(TransmitFile.Socket);
 End;
 
 Procedure TForm1.LTCPComponent1CanSend(aSocket: TLSocket);
@@ -351,7 +416,7 @@ Var
   d2, d: int64;
   t: String;
 Begin
-  If ProgramState <> sCSendData Then
+  If (ProgramState <> sCSendData) Or (aSocket <> TransmitFile.Socket) Then
     exit;
   Repeat
     //    if not assigned(Transmitbuffer) then exit;
@@ -370,6 +435,7 @@ Begin
       Inc(j);
     End;
     sent := LTCPComponent1.Send(Data, j, aSocket);
+    If ProgramState <> sCSendData Then exit; // Die Verbindung wurde getrennt, siehe LTCPComponent1Error
     Transmitbuffer.Position := opos + sent;
     If TransmitFile.LastTime + 1000 < GetTickCount Then Begin
       ProgressBar1.Position := round((TransmitFile.Stream.Position * 100) / TransmitFile.filesize);
@@ -379,7 +445,7 @@ Begin
         t := IntToStr(d Div 1024) + ' KB / Sec';
         If d <> 0 Then Begin
           d2 := (TransmitFile.filesize - TransmitFile.Stream.Position);
-          d := d2 Div d; // Das Geht aus irgend einem Grund nicht, aber warum ???
+          d := d2 Div d;
           t := t + '     Time : ' + pretty(d);
         End;
         label9.Caption := t;
@@ -389,7 +455,8 @@ Begin
 {$IFDEF LINUX}
       form1.Refresh;
 {$ENDIF}
-      Application.ProcessMessages;
+      UpdateGui;
+      If fDisconnectRequest Or isclosing Then exit; // Der Benutzer hat die Verbindung getrennt
     End;
   Until (Sent = 0);
 End;
@@ -407,10 +474,202 @@ Begin
   button7.Enabled := True;
 End;
 
+(*
+ * Während ein L-net Ereignis läuft, darf kein modaler Dialog geöffnet werden, da L-net solange
+ * keine weiteren Ereignisse verarbeitet (z.B. das Trennen der Verbindung).
+ *)
+
+Procedure TForm1.ShowInfo(Const aText: String);
+Begin
+  If fInfoText <> '' Then fInfoText := fInfoText + LineEnding;
+  fInfoText := fInfoText + aText;
+  Application.QueueAsyncCall(@DoShowInfo, 0);
+End;
+
+Procedure TForm1.DoShowInfo(Data: PtrInt);
+Var
+  s: String;
+Begin
+  s := fInfoText;
+  fInfoText := '';
+  If (s <> '') And (Not isclosing) Then ShowMessage(s);
+End;
+
+(*
+ * Wird die Verbindung getrennt, während L-net noch in einem ihrer Ereignisse ist, dann kommt L-net
+ * durcheinander -> Der Wunsch wird nur gemerkt und danach ausgeführt.
+ *)
+
+Procedure TForm1.UpdateGui;
+Begin
+  fDisconnectRequest := False;
+  fInLNetEvent := True;
+  Application.ProcessMessages;
+  fInLNetEvent := False;
+  If fDisconnectRequest Then Application.QueueAsyncCall(@DoDisconnect, 0);
+End;
+
+Procedure TForm1.DoDisconnect(Data: PtrInt);
+Begin
+  fDisconnectRequest := False;
+  If FIsserver Then Begin
+    Button2Click(Nil);
+  End
+  Else Begin
+    Button4Click(Nil);
+  End;
+End;
+
+Procedure TForm1.AskForFile(Data: PtrInt);
+Var
+  t: String;
+Begin
+  If fAskingForFile Or (Not assigned(TransmitFile.Socket)) Then exit;
+  fAskingForFile := True;
+  Try
+    SaveDialog1.FileName := TransmitFile.Filename;
+    If Not SaveDialog1.Execute Then Begin
+      If assigned(TransmitFile.Socket) Then Begin
+        TransmitFile.Socket.SendMessage('The receiver canceled the transfer.');
+        ResetTransfer;
+        Button7.Enabled := True;
+      End;
+      exit;
+    End;
+    TransmitFile.Filename := SaveDialog1.FileName;
+    Form2Option := FileOverwrite;
+    If FileExistsUTF8(TransmitFile.Filename) Then Begin
+      Form2Option := -1;
+      form2.ShowModal;
+    End;
+  Finally
+    fAskingForFile := False;
+  End;
+  If Not assigned(TransmitFile.Socket) Then Begin
+    ShowInfo('The connection was closed, before the transfer could start.');
+    exit;
+  End;
+  t := '';
+  Try
+    Case (Form2Option) Of
+      FileOverwrite: Begin
+          TransmitFile.Stream := TFileStream.Create(utf8tosys(TransmitFile.filename), fmcreate Or fmopenwrite);
+          t := 'OK';
+        End;
+      FileContinue: Begin
+          TransmitFile.Stream := TFileStream.Create(utf8tosys(TransmitFile.filename), fmopenwrite);
+          If TransmitFile.Stream.Size > TransmitFile.Filesize Then Begin
+            Raise exception.create('The existing file is bigger than the file to receive, it is not possible to continue.');
+          End;
+          TransmitFile.Stream.Position := TransmitFile.Stream.Size;
+          t := 'CONTINUE~' + inttostr(TransmitFile.Stream.Size);
+        End;
+    End;
+  Except
+    On e: Exception Do Begin
+      TransmitFile.Socket.SendMessage('Error, the receiver could not open the file.');
+      ResetTransfer;
+      Button7.Enabled := True;
+      ShowInfo(e.Message);
+      exit;
+    End;
+  End;
+  If TransmitFile.Stream.Position >= TransmitFile.Filesize Then Begin
+    // Es gibt nichts zu übertragen (leere Datei oder bereits vollständig)
+    TransmitFile.Socket.SendMessage('FIN');
+    TransferFinished;
+    exit;
+  End;
+  TransmitFile.LastTime := GetTickCount;
+  TransmitFile.LastPos := TransmitFile.Stream.Position;
+  ProgramState := sSReceiveData;
+  label9.Visible := True;
+  label13.Visible := True;
+  ProgressBar1.Visible := True;
+  ProgressBar1.Position := 0;
+  TransmitFile.Socket.SendMessage(t);
+End;
+
+Procedure TForm1.ResetTransfer;
+Begin
+  If assigned(TransmitFile.Stream) Then
+    TransmitFile.Stream.Free;
+  TransmitFile.Stream := Nil;
+  TransmitFile.Socket := Nil;
+  ProgramState := sSWaitForFileInfo;
+  Label9.Visible := False;
+  Label13.Visible := False;
+  ProgressBar1.Visible := False;
+End;
+
+Procedure TForm1.TransferFinished;
+Begin
+  ResetTransfer;
+  Button7.Enabled := True;
+  If CheckBox5.Checked Then Begin
+    sleep(1000); // Warten, das die "Fin" Nachricht auch sicher raus geht.
+    // Wir trennen die Verbindung
+    If FIsserver Then Begin
+      Button2Click(Nil);
+    End
+    Else Begin
+      Button4Click(Nil);
+    End;
+    sleep(1000);
+    ShutdownPC(); // Linux Runterfahren
+    halt; // Sollten wir dann noch Leben, beenden wir uns selbst.
+  End
+  Else Begin
+    ShowInfo('Finished.');
+  End;
+End;
+
+Function TForm1.SSLAvailable: Boolean;
+Begin
+{$IFDEF Linux}
+  result := assigned(LSSLSessionComponent2);
+{$ELSE}
+  result := false;
+{$ENDIF}
+End;
+
+Procedure TForm1.ApplySSLSettings;
+Begin
+{$IFDEF Linux}
+  If Not SSLAvailable Then exit;
+  // L-net verträgt Änderungen nur, wenn SSL Aktiv ist, sonst wird ihr alter Kontext mehrfach frei gegeben
+  LSSLSessionComponent2.SSLActive := CheckBox1.Checked;
+  If CheckBox1.Checked Then Begin
+    Case RadioGroup1.ItemIndex Of
+      0: LSSLSessionComponent2.Method := msTLS;
+      1: LSSLSessionComponent2.Method := msTLSv1_2;
+    End;
+    LSSLSessionComponent2.CAFile := edit6.Text;
+    LSSLSessionComponent2.KeyFile := edit7.Text;
+    LSSLSessionComponent2.Password := edit8.Text;
+  End;
+{$ENDIF}
+End;
+
+Procedure TForm1.ShowClientDisconnected;
+Begin
+  label6.Caption := 'not connected';
+  GroupBox2.Enabled := True;
+  GroupBox3.Enabled := SSLAvailable;
+  label10.Caption := '';
+  CheckBox3.Enabled := True;
+  edit3.Enabled := True;
+  edit2.Enabled := True;
+  Button7.Enabled := False;
+End;
+
 Procedure TForm1.LTCPComponent1Disconnect(aSocket: TLSocket);
 Begin
   If FIsServer Then Begin
-    label10.Caption := '';
+    If aSocket = TransmitFile.Socket Then ResetTransfer;
+    // Der eigene Server Socket und der gerade getrennte werden noch mit gezählt
+    If LTCPComponent1.Count <= 2 Then label10.Caption := '';
+    Button7.Enabled := (LTCPComponent1.Count > 2) And (Not assigned(TransmitFile.Socket));
   End
   Else Begin
     Button4.OnClick(Nil);
@@ -428,7 +687,18 @@ End;
 
 Procedure TForm1.LTCPComponent1Error(Const msg: String; aSocket: TLSocket);
 Begin
-  ShowMessage(msg);
+  // Bei einem Fehler während des Sendens kommt kein OnDisconnect mehr
+  If assigned(aSocket) And (aSocket = TransmitFile.Socket) Then Begin
+    ResetTransfer;
+    If FIsserver Then Begin
+      label10.Caption := '';
+      Button7.Enabled := False;
+    End
+    Else Begin
+      ShowClientDisconnected;
+    End;
+  End;
+  ShowInfo(msg);
 End;
 
 Procedure TForm1.LTCPComponent1Receive(aSocket: TLSocket);
@@ -443,45 +713,26 @@ Begin
     sSWaitForFileInfo: Begin // Der Empfänger Wartet auf die Dateiinformationen
         // Auspacken Dateinamen und Dateigröße
         If aSocket.GetMessage(s) > 0 Then Begin
-          TransmitFile.filesize := 0;
+          If aSocket = TransmitFile.Socket Then exit; // Der Benutzer hat noch nicht entschieden
+          filename := '';
+          d := -1;
           For i := length(s) Downto 1 Do Begin
             If s[i] = '~' Then Begin
-              TransmitFile.filesize := StrToInt64Def(copy(s, i + 1, length(s)), 0);
+              d := StrToInt64Def(copy(s, i + 1, length(s)), -1);
               filename := copy(s, 1, i - 1);
               break;
             End;
           End;
-          If TransmitFile.filesize <> 0 Then Begin
-            SaveDialog1.FileName := filename;
-            If SaveDialog1.Execute Then Begin
-              TransmitFile.filename := SaveDialog1.FileName;
-              If assigned(TransmitFile.Stream) Then
-                TransmitFile.Stream.Free;
-              TransmitFile.Stream := Nil;
-              Form2Option := FileOverwrite;
-              If FileExistsUTF8(TransmitFile.filename) Then Begin
-                Form2Option := -1;
-                form2.ShowModal;
-              End;
-              ProgramState := sSReceiveData;
-              TransmitFile.LastTime := GetTickCount;
-              label9.Visible := True;
-              label13.Visible := True;
-              ProgressBar1.Visible := True;
-              ProgressBar1.Position := 0;
-              Button7.Enabled := False;
-              Case (Form2Option) Of
-                FileOverwrite: Begin
-                    TransmitFile.Stream := TFileStream.Create(utf8tosys(TransmitFile.filename), fmcreate Or fmopenwrite);
-                    asocket.SendMessage('OK');
-                  End;
-                FileContinue: Begin
-                    TransmitFile.Stream := TFileStream.Create(utf8tosys(TransmitFile.filename), fmopenwrite);
-                    TransmitFile.Stream.Position := TransmitFile.Stream.Size;
-                    asocket.SendMessage('CONTINUE~' + inttostr(TransmitFile.Stream.Size));
-                  End;
-              End;
+          If d >= 0 Then Begin
+            If fAskingForFile Or assigned(TransmitFile.Socket) Then Begin
+              aSocket.SendMessage('The receiver is busy.');
+              exit;
             End;
+            TransmitFile.Filename := RemovePath(filename);
+            TransmitFile.Filesize := d;
+            TransmitFile.Socket := aSocket;
+            Button7.Enabled := False;
+            Application.QueueAsyncCall(@AskForFile, 0);
           End
           Else Begin
             // Ungültige daten Übertragen ..
@@ -489,12 +740,31 @@ Begin
         End;
       End;
     sCWaitForFileAcknowledge: Begin // Der Sender Wartet auf die Starte Senden Nachricht
-        If aSocket.GetMessage(s) > 0 Then Begin
-          If s = 'OK' Then Begin
+        If (aSocket.GetMessage(s) > 0) And (aSocket = TransmitFile.Socket) Then Begin
+          d := -1;
+          If s = 'OK' Then d := 0;
+          If pos('CONTINUE~', s) = 1 Then d := StrToInt64Def(copy(s, pos('~', s) + 1, length(s)), -1);
+          If s = 'FIN' Then Begin // Der Empfänger hat bereits alles
+            TransferFinished;
+          End
+          Else If (d < 0) Or (d > TransmitFile.Filesize) Then Begin
+            // Der Empfänger hat abgelehnt
+            ResetTransfer;
+            Button7.Enabled := True;
+            ShowInfo(s);
+          End
+          Else Begin
             // Start des Filetransfer
-            If assigned(TransmitFile.Stream) Then
-              TransmitFile.Stream.Free;
-            TransmitFile.Stream := TFileStream.Create(utf8tosys(TransmitFile.filename), fmopenread);
+            Try
+              TransmitFile.Stream := TFileStream.Create(utf8tosys(TransmitFile.filename), fmopenread);
+              TransmitFile.Stream.Position := d;
+            Except
+              On e: Exception Do Begin
+                aSocket.Disconnect(true); // Der Empfänger wartet bereits auf die Daten
+                ShowInfo(e.Message);
+                exit;
+              End;
+            End;
             ProgramState := sCSendData;
             ProgressBar1.Position := 0;
             ProgressBar1.Visible := True;
@@ -503,33 +773,15 @@ Begin
             Label9.Caption := '';
             Transmitbuffer.Clear; // Löschen von allem was bisher war
             TransmitFile.LastTime := GetTickCount;
+            TransmitFile.LastPos := d;
             // Starten des Senden Vorgangs
             LTCPComponent1.OnCanSend(aSocket);
-          End
-          Else If pos('CONTINUE', s) = 1 Then Begin
-            d := strtoint64(copy(s, pos('~', s) + 1, length(s)));
-            // Start des Filetransfer
-            If assigned(TransmitFile.Stream) Then
-              TransmitFile.Stream.Free;
-            TransmitFile.Stream := TFileStream.Create(utf8tosys(TransmitFile.filename), fmopenread);
-            TransmitFile.Stream.Position := d;
-            ProgramState := sCSendData;
-            ProgressBar1.Visible := True;
-            Label9.Visible := True;
-            Label13.Visible := True;
-            Label9.Caption := '';
-            Transmitbuffer.Clear; // Löschen von allem was bisher war
-            TransmitFile.LastTime := GetTickCount;
-            // Starten des Senden Vorgangs
-            LTCPComponent1.OnCanSend(aSocket);
-          End
-          Else Begin
-            ShowMessage(s);
           End;
         End;
       End;
     sSReceiveData: Begin // Der Empfänger Empfängt Daten
         j := aSocket.Get(Data, JunkSize);
+        If aSocket <> TransmitFile.Socket Then exit; // Ein anderer Client, seine Daten gehören nicht in die Datei
         If TransmitFile.Stream.position + j <= TransmitFile.filesize Then Begin
           For i := 0 To j - 1 Do Begin
             Data[i] := Data[i] Xor SimplePassWD;
@@ -541,28 +793,20 @@ Begin
             Data[i] := Data[i] Xor SimplePassWD;
           End;
         End;
-        TransmitFile.stream.Write(Data, j);
-        If TransmitFile.Stream.position >= TransmitFile.filesize Then Begin
-          // Die Übertragung ist beendet.
-          TransmitFile.Stream.Free;
-          TransmitFile.Stream := Nil;
-          ProgramState := sSWaitForFileInfo;
-          aSocket.SendMessage('FIN');
-          Label9.Visible := False;
-          Label13.Visible := False;
-          ProgressBar1.Visible := False;
-          Button7.Enabled := True;
-          If CheckBox5.Checked Then Begin
-            sleep(1000); // Warten, das die "Fin" Nachricht auch sicher raus geht.
-            Button2Click(Nil); // Wir trennen die Verbindung
-            sleep(1000); // Warten, das die "Fin" Nachricht auch sicher raus geht.
-            ShutdownPC(); // Linux Runterfahren
-            halt; // Sollten wir dann noch Leben, beenden wir uns selbst.
-          End
-          Else Begin
-            ShowMessage('Finished.');
+        Try
+          TransmitFile.stream.WriteBuffer(Data, j);
+        Except
+          On e: Exception Do Begin
+            aSocket.Disconnect(true); // Nur so bekommt der Sender mit, dass es nicht weiter geht
+            ShowInfo(e.Message);
             exit;
           End;
+        End;
+        If TransmitFile.Stream.position >= TransmitFile.filesize Then Begin
+          // Die Übertragung ist beendet.
+          aSocket.SendMessage('FIN');
+          TransferFinished;
+          exit;
         End;
         If TransmitFile.LastTime + 1000 < GetTickCount Then Begin
           ProgressBar1.Position := round((TransmitFile.Stream.Position * 100) / TransmitFile.filesize);
@@ -582,29 +826,13 @@ Begin
 {$IFDEF LINUX}
           form1.Refresh;
 {$ENDIF}
-          Application.ProcessMessages;
+          UpdateGui;
         End;
       End;
     sCSendData: Begin // Der Sender Hat Gesendet und wartet auf das "Fin" des Empfängers.
         If aSocket.GetMessage(s) > 0 Then Begin
-          If s = 'FIN' Then Begin
-            TransmitFile.Stream.Free;
-            TransmitFile.Stream := Nil;
-            ProgramState := sSWaitForFileInfo;
-            Label9.Visible := False;
-            Label13.Visible := False;
-            ProgressBar1.Visible := False;
-            Button7.Enabled := True;
-            If CheckBox5.Checked Then Begin
-              sleep(1000);
-              Button4Click(Nil); // Wir Trennen die Verbindung.
-              sleep(1000);
-              ShutdownPC(); // Linux Runterfahren
-              halt; // Sollten wir dann noch Leben, beenden wir uns selbst.
-            End
-            Else Begin
-              ShowMessage('Finished.');
-            End;
+          If (s = 'FIN') And (aSocket = TransmitFile.Socket) Then Begin
+            TransferFinished;
           End;
         End;
       End;
@@ -614,6 +842,7 @@ End;
 Procedure TForm1.RadioGroup1Click(Sender: TObject);
 Begin
 {$IFDEF Linux}
+  If Not (SSLAvailable And CheckBox1.Checked) Then exit; // Siehe ApplySSLSettings
   Case RadioGroup1.ItemIndex Of
     0: LSSLSessionComponent2.Method := msTLS;
     1: LSSLSessionComponent2.Method := msTLSv1_2;
@@ -629,15 +858,9 @@ End;
 Procedure TForm1.Button1Click(Sender: TObject);
 Begin
   // receiver Connect
+  If fInLNetEvent Then exit; // Während einer Übertragung muss zuerst getrennt werden
   Button4.OnClick(Nil);
-{$IFDEF Linux}
-  If CheckBox1.Checked Then Begin
-    LSSLSessionComponent2.CAFile := edit6.Text;
-    LSSLSessionComponent2.KeyFile := edit7.Text;
-    LSSLSessionComponent2.Password := edit8.Text;
-  End;
-  LSSLSessionComponent2.SSLActive := CheckBox1.Checked;
-{$ENDIF}
+  ApplySSLSettings;
   If CheckBox2.Checked Then Begin
     LTCPComponent1.SocketNet := LAF_INET6;
   End
@@ -664,13 +887,15 @@ End;
 Procedure TForm1.Button2Click(Sender: TObject);
 Begin
   // Receiver Disconnect
+  If fInLNetEvent Then Begin
+    fDisconnectRequest := True; // Siehe UpdateGui
+    exit;
+  End;
   LTCPComponent1.Disconnect(True);
-  If assigned(TransmitFile.Stream) Then
-    TransmitFile.Stream.Free;
-  TransmitFile.Stream := Nil;
+  ResetTransfer;
   label3.Caption := 'not connected';
   GroupBox1.Enabled := True;
-  GroupBox3.Enabled := True;
+  GroupBox3.Enabled := SSLAvailable;
   label10.Caption := '';
   CheckBox2.Enabled := True;
   edit1.Enabled := True;
@@ -680,15 +905,9 @@ End;
 Procedure TForm1.Button3Click(Sender: TObject);
 Begin
   // Sender Connect
+  If fInLNetEvent Then exit; // Während einer Übertragung muss zuerst getrennt werden
   Button2.OnClick(Nil);
-{$IFDEF Linux}
-  If CheckBox1.Checked Then Begin
-    LSSLSessionComponent2.CAFile := edit6.Text;
-    LSSLSessionComponent2.KeyFile := edit7.Text;
-    LSSLSessionComponent2.Password := edit8.Text;
-  End;
-  LSSLSessionComponent2.SSLActive := CheckBox1.Checked;
-{$ENDIF}
+  ApplySSLSettings;
   If CheckBox3.Checked Then Begin
     LTCPComponent1.SocketNet := LAF_INET6;
   End
@@ -704,18 +923,13 @@ End;
 Procedure TForm1.Button4Click(Sender: TObject);
 Begin
   // Sender Disconnect
-  label6.Caption := 'not connected';
+  If fInLNetEvent Then Begin
+    fDisconnectRequest := True; // Siehe UpdateGui
+    exit;
+  End;
   LTCPComponent1.Disconnect(True);
-  If assigned(TransmitFile.Stream) Then
-    TransmitFile.Stream.Free;
-  TransmitFile.Stream := Nil;
-  GroupBox2.Enabled := True;
-  GroupBox3.Enabled := True;
-  label10.Caption := '';
-  CheckBox3.Enabled := True;
-  edit3.Enabled := True;
-  edit2.Enabled := True;
-  Button7.Enabled := False;
+  ResetTransfer;
+  ShowClientDisconnected;
 End;
 
 Procedure TForm1.Button5Click(Sender: TObject);
@@ -734,11 +948,13 @@ End;
 Procedure TForm1.Button7Click(Sender: TObject);
 Begin
   If FileExistsUTF8(edit4.Text) Then Begin
+    If Not assigned(LTCPComponent1.Iterator) Then exit; // Keine Verbindung
     ProgramState := sCWaitForFileAcknowledge;
-    LTCPComponent1.SendMessage(ExtractFileName(Edit4.Text) + '~' + IntToStr(FileSize(utf8tosys(Edit4.Text))));
+    TransmitFile.Socket := LTCPComponent1.Iterator;
     TransmitFile.filename := Edit4.Text;
     TransmitFile.filesize := FileSize(utf8tosys(Edit4.Text));
     Button7.Enabled := False;
+    LTCPComponent1.SendMessage(ExtractFileName(Edit4.Text) + '~' + IntToStr(TransmitFile.filesize));
   End
   Else Begin
     Showmessage(format('Error could not open ' + LineEnding + '%s', [edit4.text]));
@@ -776,7 +992,7 @@ End;
 Procedure TForm1.CheckBox1Change(Sender: TObject);
 Begin
 {$IFDEF Linux}
-  LSSLSessionComponent2.SSLActive := CheckBox1.Checked;
+  If SSLAvailable Then LSSLSessionComponent2.SSLActive := CheckBox1.Checked;
 {$ENDIF}
 End;
 
