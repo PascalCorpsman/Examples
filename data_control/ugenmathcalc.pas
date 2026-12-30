@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ugenmathcalc.pas                                                 1.11.2007 *)
 (*                                                                            *)
-(* Version     : 0.12                                                         *)
+(* Version     : 0.13                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -51,6 +51,8 @@
 (*                      Fix Memleaks on invalid formulas and callback vars    *)
 (*                      Parse did not work correct after an exception         *)
 (*                      Parse does not change the given TokenList anymore     *)
+(*               0.13 - Added SamePriority for binary operators with equal    *)
+(*                      binding (e.g. 6 * 2 div 4)                            *)
 (*                                                                            *)
 (******************************************************************************)
 Unit ugenmathcalc;
@@ -185,6 +187,7 @@ Type
 {$ENDIF}
     BinProc: TBinProc;
     SBinProc: TShortBinProc;
+    SamePriority: Boolean; // Wenn True, dann bindet der Operator genauso stark, wie der Operator davor
     Identifer: String;
   End;
 
@@ -207,7 +210,7 @@ Type
     OnFreeValue: TFreeProc; // Wird aufgerufen um die Pointer entsprechend wieder Frei zu geben
     Constructor Create;
     Destructor Destroy; override;
-    Procedure AddBinOP(Identifer: String; Proc: TBinProc);
+    Procedure AddBinOP(Identifer: String; Proc: TBinProc; SamePriority: Boolean = false); // SamePriority = True => bindet genauso stark, wie der davor angefügte Binäre Operator (Auswertung von Links nach Rechts)
     Procedure AddShortBinOP(Identifer: String; Proc: TShortBinProc);
 {$IFDEF Beidseitig}
     Procedure AddUnOP_Left(Identifer: String; Proc: TUnProc);
@@ -465,7 +468,8 @@ Begin
   ClearOPs;
 End;
 
-Procedure TGenMathCalc.AddBinOP(Identifer: String; Proc: TBinProc);
+Procedure TGenMathCalc.AddBinOP(Identifer: String; Proc: TBinProc;
+  SamePriority: Boolean);
 Var
   i: Integer;
 Begin
@@ -479,7 +483,14 @@ Begin
     //If Foperators[i].Identifer = Identifer Then
     If (Foperators[i].Identifer = Identifer) And (assigned(Foperators[i].BinProc) Or assigned(Foperators[i].SBinProc)) Then
       Raise Exception.create('Error double used Identifer.');
+  If SamePriority Then Begin
+    If high(Foperators) = -1 Then
+      Raise Exception.create('Error, there is no operator with the same priority.');
+    If Not (assigned(Foperators[high(Foperators)].BinProc) Or assigned(Foperators[high(Foperators)].SBinProc)) Then
+      Raise Exception.create('Error, there is no binary operator with the same priority.');
+  End;
   setlength(Foperators, high(Foperators) + 2);
+  Foperators[high(Foperators)].SamePriority := SamePriority;
   //  Foperators[high(Foperators)].Unaer := False;
   Foperators[high(Foperators)].BinProc := Proc;
   Foperators[high(Foperators)].SBinProc := Nil;
@@ -878,7 +889,7 @@ Function TGenMathCalc.ParseHelper(Var TokenList: TTokenarray; Varlist: TVarlist;
 
   Function PosP(Substr: Integer; Const S: Array Of PCalcTree): Integer;
   Var
-    i: Integer;
+    i, Last: Integer;
   Begin
 {$IFDEF Beidseitig}
 {$WARNING ACHTUNG bei Beidseitig Unären Operatoren muss die Suchrichtung der Bindungsrichtung der Operatoren angepasst werden !!}
@@ -894,9 +905,13 @@ Function TGenMathCalc.ParseHelper(Var TokenList: TTokenarray; Varlist: TVarlist;
       End;
     End
     Else Begin
+      // Alle Operatoren mit gleicher Bindung werden gemeinsam gesucht
+      Last := Substr;
+      While (Last < high(FOperators)) And FOperators[Last + 1].SamePriority Do
+        inc(Last);
       // Bei Binären Operanden muss von Links nach Rechts geparst werden, sonst wäre 6 - 3 - 3 = 6
       For i := 0 To High(s) Do Begin
-        If (s[i]^.Operation = Substr) And Not (s[i]^.alreadyParsed) Then Begin
+        If (s[i]^.Operation >= Substr) And (s[i]^.Operation <= Last) And Not (s[i]^.alreadyParsed) Then Begin
           result := i;
           break;
         End;
