@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* umapviewer.pas                                                  ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -40,6 +40,11 @@
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Port to shader                                        *)
+(*               0.03 - FIX: DecodeKoordinate returned 60.000 minutes         *)
+(*                      FIX: map scale and 161m circles depend on latitude    *)
+(*                           -> ZoomLevelToGroundResolution needs the latitude*)
+(*                      FIX: broken tiles stayed in cache forever             *)
+(*                      FIX: EmptyTileCache removed images of the application *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -112,6 +117,7 @@ Type
     fProxy: TProxySettings; // Die Userdaten für den Proxy Server
 
     fPoints: Array Of TImageInfoRecord; // Container für die Zusätzlich an zu zeigenden Punkte
+    fTiles: Array Of String; // Die Namen aller Tiles, welche in die OpenGL_GraphikEngine geladen wurden
 
     Function GetImage(index: integer): TImageInfoRecord;
     Function GetImageCount: integer;
@@ -219,7 +225,7 @@ Type
    *)
 Procedure EncodeKoordinate(Out Coord: Double; a, b, c: String);
 Procedure DecodeKoordinate(Coord: Double; Out a: String; Out b: String; Out c: String);
-Function ZoomLevelToGroundResolution(Level: integer): Extended; // Liefert zum Zoom Level die Streck in Meter die 256 Pixel (1-Tile) überdecken.
+Function ZoomLevelToGroundResolution(Level: integer; Lat: Extended): Extended; // Liefert zum Zoom Level die Strecke in Meter, die 256 Pixel (1-Tile) auf dem Breitengrad Lat überdecken.
 
 Operator = (a, b: TImageInfoRecord): boolean;
 
@@ -244,36 +250,12 @@ Begin
     (p.y >= min(r.Top, r.Bottom)) And (p.y <= max(r.Top, r.Bottom));
 End;
 
-Function ZoomLevelToGroundResolution(Level: integer): Extended;
+Function ZoomLevelToGroundResolution(Level: integer; Lat: Extended): Extended;
 Begin
-  // Table taken from : https://msdn.microsoft.com/en-us/library/bb259689.aspx
-  result := 0;
-  Case level Of
-    1: result := 782715170;
-    2: result := 391357585;
-    3: result := 195678792;
-    4: result := 97839396;
-    5: result := 48919698;
-    6: result := 24459849;
-    7: result := 12229925;
-    8: result := 6114962;
-    9: result := 3057481;
-    10: result := 1528741;
-    11: result := 764370;
-    12: result := 382185;
-    13: result := 191093;
-    14: result := 95546;
-    15: result := 47773;
-    16: result := 23887;
-    17: result := 11943;
-    18: result := 5972;
-    19: result := 2986;
-    20: result := 1493;
-    21: result := 746;
-    22: result := 373;
-    23: result := 187;
-  End;
-  result := result / (16 * 4); // Where the hell comes this factor from ?
+  // Siehe: https://msdn.microsoft.com/en-us/library/bb259689.aspx
+  // Auf Zoomlevel 0 passt der ganze Äquator auf 1 Tile, mit jedem Level halbiert sich das.
+  // Durch die Mercatorprojektion werden die Strecken zu den Polen hin kleiner => cos(Lat)
+  result := 2 * pi * EARTH_RADIUS * cos(degtorad(Lat)) / (int64(1) Shl Level);
 End;
 
 Operator = (a, b: TImageInfoRecord): boolean;
@@ -411,6 +393,10 @@ Begin
     Else Begin
       c := format('%.3d', [((c_ - 1000))], DefFormat);
       b := format('%.2d', [(trunc(i / 1000000) + c_ Div 1000)], DefFormat);
+    End;
+    If abs(trunc(i / 1000000) + c_ Div 1000) = 60 Then Begin // 59.9995' wird zum nächsten vollen Grad
+      a := floattostr(v + c_ Div 1000, DefFormat);
+      b := '00';
     End;
   End
   Else Begin
@@ -825,7 +811,7 @@ Begin
 {$ENDIF}
       End;
       If Show161Ranges Then Begin
-        d := ZoomLevelToGroundResolution(FZoom); // 256 Pixel sind nun diese Level
+        d := ZoomLevelToGroundResolution(FZoom, fPoints[i].y); // 256 Pixel sind nun diese Level
         d := (2 * 161 * 256) / d;
         If d > 5 Then Begin
 {$IFDEF LEGACYMODE}
@@ -862,7 +848,7 @@ Begin
 {$ENDIF}
   If fShowScale Then Begin
     OpenGL_ASCII_Font.Color := clblack;
-    d := ZoomLevelToGroundResolution(FZoom); // 256 Pixel sind nun diese Level
+    d := ZoomLevelToGroundResolution(FZoom, GetMouseMapLongLat(fOpenGLControl.Width Div 2, fOpenGLControl.Height Div 2).Y); // 256 Pixel sind nun diese Level
     d := d * 100 / 256; // Umrechen in 100 Pixel entsprechen.
     s := PrettyScale(d);
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -889,8 +875,17 @@ Begin
 End;
 
 Procedure tMapViewer.EmptyTileCache;
+Var
+  i: Integer;
+  gi: TGraphikItem;
 Begin
-  OpenGL_GraphikEngine.Clear;
+  // Kein OpenGL_GraphikEngine.Clear, sonst sind auch die Graphiken der Anwendung weg (z.B. die aus AddImageOnCoord)
+  For i := 0 To high(fTiles) Do Begin
+    If OpenGL_GraphikEngine.FindItem(fTiles[i], gi) Then Begin
+      OpenGL_GraphikEngine.RemoveGraphik(gi);
+    End;
+  End;
+  setlength(fTiles, 0);
 End;
 
 Procedure tMapViewer.CenterLongLat(Lon, Lat: Double);
@@ -1051,6 +1046,7 @@ Var
   img: TGraphic;
   b: TBitmap;
   DefFormat: TFormatSettings;
+  gi: TGraphikItem;
 Begin
   If length(MapLocalization) <> 2 Then // Init
     MapLocalization := 'en';
@@ -1058,8 +1054,11 @@ Begin
   DefFormat.DecimalSeparator := '.';
   // Haben wir die Datei schon geladen ?
   s := format('%s_%s_%d_%d_%d', [MapSourceToString(FSource), lowercase(MapLocalization), x, y, z], DefFormat);
-  result := OpenGL_GraphikEngine.Finditem(s, false).Image;
-  If result > 0 Then exit;
+  If OpenGL_GraphikEngine.Finditem(s, gi) Then Begin
+    result := gi.Image;
+    exit;
+  End;
+  result := 0;
   // Nein, haben wir sie auf dem HDD Cache ?
   f := fCacheFolder + s;
   Case FSource Of
@@ -1095,22 +1094,31 @@ Begin
   If FileExistsUTF8(f) Or ((Not fStopDownloading) And DownLoadFile(url, f, fProxy)) Then Begin
     // Die Datei konnte geladen werden, nun aber ab damit in die Graphic Engine
     img := Nil;
-    If IsValidJPEG(f) Then Begin
-      img := TJPEGImage.Create;
-      img.LoadFromFile(f);
-    End
-    Else Begin
-      If IsValidPNG(f) Then Begin
-        img := TPortableNetworkGraphic.Create;
+    Try
+      If IsValidJPEG(f) Then Begin
+        img := TJPEGImage.Create;
         img.LoadFromFile(f);
+      End
+      Else Begin
+        If IsValidPNG(f) Then Begin
+          img := TPortableNetworkGraphic.Create;
+          img.LoadFromFile(f);
+        End;
       End;
+    Except
+      FreeAndNil(img); // z.B. eine nicht vollständig geladene Datei
     End;
-    If Not assigned(img) Then exit;
+    If Not assigned(img) Then Begin
+      DeleteFileUTF8(f); // Sonst würde die defekte Datei für immer im Cache bleiben und nie neu geladen werden
+      exit;
+    End;
     b := TBitmap.Create;
     b.Assign(img);
     img.free;
     // Wat ein Glück, dass all diese Tiles alle 256x256 Groß sind ;)
     result := OpenGL_GraphikEngine.LoadGraphikItem(b, s).Image;
+    setlength(fTiles, high(fTiles) + 2);
+    fTiles[high(fTiles)] := s;
     b.free;
   End;
 End;
