@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uLZW.pas                                                       28.03.2009  *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -24,6 +24,13 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - Fix: DeCompress (Stream -> File) compressed the data  *)
+(*                      Fix: DeCompress of an empty file                      *)
+(*                      Fix: last byte was wrong / missing, if the dictionary *)
+(*                           reached a power of 2 with it                     *)
+(*                      Fix: AV / range check on the last element and on      *)
+(*                           invalid data, memleaks and open files after an   *)
+(*                           exception                                        *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -268,18 +275,28 @@ Begin
     Bevor := Fanker;
     i := 0;
     // Suchen der Stelle wo wir unser Element einfügen müssen
-    While assigned(p) Do Begin
+    While assigned(p) And (i <= high(Value)) Do Begin
       If p^.value = value[i] Then Begin
         Parent := p;
         Bevor := Nil;
         p := p^.Child;
         // Der Clou ist, dass i niemals Größer wird als High(Value) bzw immer bei High Value stehen bleibt
+        // Ausnahme : das letzte Element der Datei, dieses kann bereits enthalten sein
         inc(i);
       End
       Else Begin
         Bevor := p;
         p := p^.Next;
       End;
+    End;
+    If Fcounter > high(felementlist) Then Begin
+      // Blockweises allokieren spart Rechenzeit auf Kosten von Speicher.
+      setlength(felementlist, high(felementlist) + 10001);
+    End;
+    If i > high(Value) Then Begin // Das Element gibt es schon, dann bekommt es einen 2. Index
+      felementlist[Fcounter] := parent;
+      inc(FCounter);
+      exit;
     End;
     // OP zeigt nun auf das Parent
     new(p);
@@ -290,10 +307,6 @@ Begin
     p^.Next := Nil;
     p^.value := value[high(Value)];
     p^.Index := FCounter;
-    If Fcounter > high(felementlist) Then Begin
-      // Blockweises allokieren spart Rechenzeit auf Kosten von Speicher.
-      setlength(felementlist, high(felementlist) + 10001);
-    End;
     felementlist[Fcounter] := p;
     If assigned(bevor) Then
       bevor^.Next := p;
@@ -458,70 +471,75 @@ Begin
   // Dieser Schritt kostet uns 4 Bytes, es ginge auch ohne, allerdings müsste dann
   // beim dekomprimieren das Dateiende mittels Exception gefunden werden => nicht sehr schön
   // TODO: Das kann auch so umgeschrieben werden, dass man die 4 Bytes nicht braucht !
+  If source.Size - source.position > high(size) Then
+    Raise EInvalidSourceStream.CreateFmt('Compress was called with a too large source stream. (Instance: %0:s)', [ClassName]);
   size := source.Size - source.position;
   Dest.Write(size, sizeof(size));
   // Der Mapper der uns das bitweise schreiben ermöglicht
   mapper := TBitStream.create();
-  // Init der benötigten Variablen
-  setlength(buf, 0);
-  index := 0;
-  LastIndex := 0;
-  setlength(tmp, 0);
-  b := 0; // Prevent Compiler Warnings
-  // Und los gehts
-  While source.Position <> source.size Do Begin
-    // Aufbau des Puffers
-    While Index <> -1 Do Begin
-      setlength(buf, high(buf) + 2);
-      source.read(b, sizeof(b));
-      buf[high(buf)] := b;
-      lastindex := Index;
-      Index := FDictionary.Find(buf);
-      // Das Ende der Datei erfordert besondere Aufmerksamkeit
-      If Source.position = source.size Then Begin
-        // Wenn das allerletzte Element nicht im Dictionary drin ist.
-        If Index = -1 Then Begin
-          setlength(tmp, high(buf));
-          For k := 0 To high(tmp) Do
-            tmp[k] := buf[k];
-          lastindex := FDictionary.Find(tmp);
-          setlength(tmp, 1);
-          tmp[0] := buf[high(buf)];
-        End
-        Else Begin
-          // Wenn es drin ist
-          lastindex := Index;
-          index := -1;
+  Try
+    // Init der benötigten Variablen
+    setlength(buf, 0);
+    index := 0;
+    LastIndex := 0;
+    setlength(tmp, 0);
+    b := 0; // Prevent Compiler Warnings
+    // Und los gehts
+    While source.Position <> source.size Do Begin
+      // Aufbau des Puffers
+      While Index <> -1 Do Begin
+        setlength(buf, high(buf) + 2);
+        source.read(b, sizeof(b));
+        buf[high(buf)] := b;
+        lastindex := Index;
+        Index := FDictionary.Find(buf);
+        // Das Ende der Datei erfordert besondere Aufmerksamkeit
+        If Source.position = source.size Then Begin
+          // Wenn das allerletzte Element nicht im Dictionary drin ist.
+          If Index = -1 Then Begin
+            setlength(tmp, high(buf));
+            For k := 0 To high(tmp) Do
+              tmp[k] := buf[k];
+            lastindex := FDictionary.Find(tmp);
+            setlength(tmp, 1);
+            tmp[0] := buf[high(buf)];
+          End
+          Else Begin
+            // Wenn es drin ist
+            lastindex := Index;
+            index := -1;
+          End;
         End;
       End;
+      // Wir haben ein Element das nicht mehr im Dictionary ist.
+      // Also fügen wir es ein
+      FDictionary.AddElement(buf);
+      // Ausgabe unseres Indexes
+      mask := CreateMask(FDictionary.count - 2);
+      For i := 1 To BitCount(FDictionary.count - 2) Do Begin
+        mapper.WriteBool((lastindex And mask) <> 0);
+        mask := mask Shr 1;
+      End;
+      Buf[0] := Buf[high(Buf)];
+      setlength(Buf, 1);
+      index := FDictionary.Find(buf);
     End;
-    // Wir haben ein Element das nicht mehr im Dictionary ist.
-    // Also fügen wir es ein
-    FDictionary.AddElement(buf);
-    // Ausgabe unseres Indexes
-    mask := CreateMask(FDictionary.count - 2);
-    For i := 1 To BitCount(FDictionary.count - 2) Do Begin
-      mapper.WriteBool((lastindex And mask) <> 0);
-      mask := mask Shr 1;
+    // Sollte das letze Element nicht gefunden worden sein, so
+    // Muss nun noch dieses eine hinzugefügt werden.
+    If high(tmp) <> -1 Then Begin
+      lastindex := FDictionary.find(tmp);
+      // Ausgabe unseres Indexes, DeCompress hat hier schon ein Element mehr
+      mask := CreateMask(FDictionary.count - 1);
+      For i := 1 To BitCount(FDictionary.count - 1) Do Begin
+        mapper.WriteBool((lastindex And mask) <> 0);
+        mask := mask Shr 1;
+      End;
     End;
-    Buf[0] := Buf[high(Buf)];
-    setlength(Buf, 1);
-    index := FDictionary.Find(buf);
+    // Übernehmen der Comprimierten Daten nach Dest
+    mapper.SaveTo(dest);
+  Finally
+    mapper.free;
   End;
-  // Sollte das letze Element nicht gefunden worden sein, so
-  // Muss nun noch dieses eine hinzugefügt werden.
-  If high(tmp) <> -1 Then Begin
-    lastindex := FDictionary.find(tmp);
-    // Ausgabe unseres Indexes
-    mask := CreateMask(FDictionary.count - 2);
-    For i := 1 To BitCount(FDictionary.count - 2) Do Begin
-      mapper.WriteBool((lastindex And mask) <> 0);
-      mask := mask Shr 1;
-    End;
-  End;
-  // Übernehmen der Comprimierten Daten nach Dest
-  mapper.SaveTo(dest);
-  mapper.free;
   setlength(buf, 0);
   FDictionary.Clear;
 End;
@@ -531,8 +549,11 @@ Var
   f: TFilestream;
 Begin
   f := Tfilestream.create(Dest, FMCreate Or FMOpenWrite);
-  Compress(Source, f);
-  f.free;
+  Try
+    Compress(Source, f);
+  Finally
+    f.free;
+  End;
 End;
 
 Procedure TLZW.Compress(Source: String; Const Dest: TStream);
@@ -540,8 +561,11 @@ Var
   f: TFilestream;
 Begin
   f := Tfilestream.create(Source, FMOpenRead);
-  Compress(f, Dest);
-  f.free;
+  Try
+    Compress(f, Dest);
+  Finally
+    f.free;
+  End;
 End;
 
 Procedure TLZW.Compress(Source, Dest: String);
@@ -549,16 +573,20 @@ Var
   f1: TFilestream;
   f2: TFilestream;
 Begin
+  f2 := Nil;
   f1 := Tfilestream.create(Source, FMOpenRead);
-  f2 := Tfilestream.create(Dest, FMCreate Or FMOpenWrite);
-  Compress(f1, f2);
-  f1.free;
-  f2.Free;
+  Try
+    f2 := Tfilestream.create(Dest, FMCreate Or FMOpenWrite);
+    Compress(f1, f2);
+  Finally
+    f1.free;
+    f2.Free;
+  End;
 End;
 
 Procedure TLZW.DeCompress(Const Source, Dest: TStream);
 Var
-  k, i, index, counter, Size: Integer;
+  k, i, index, Size: Integer;
   b: Byte;
   mapper: TBitStream;
   Buf, element: TElement;
@@ -572,70 +600,78 @@ Begin
   InitDict;
   // Auslesen der Gesamtgröße der zu entpackenden Datei
   size := 0; // Prevent Compiler Warnings
-  Source.read(size, sizeof(size));
-  counter := Dest.Position + Size;
+  If (Source.read(size, sizeof(size)) <> sizeof(size)) Or (Size < 0) Then
+    Raise EInvalidInputData.CreateFmt('DeCompress was called with Invalid Input Data. (Instance: %0:s)', [ClassName]);
+  If Size = 0 Then exit;
   // Der Mapper ermöglicht bitweisen Zugriff
   mapper := TBitStream.create();
-  mapper.CopyFrom(source, source.Size - source.Position);
-  setlength(buf, 0);
-  // Vorspiel
-  // Einlesen des 1. Index
-  index := 0;
-  For i := 1 To BitCount(FDictionary.count - 1) Do Begin
-    index := index Shl 1;
-    If mapper.ReadBool Then
-      index := index Or 1;
-  End;
-  // Auslesen des Elementes
-  element := FDictionary.Get(Index);
-  // Initialisieren des Puffers
-  setlength(buf, 1);
-  buf[0] := element[0];
-  b := buf[0];
-  // Schreiben des Ersten entpackten Elementes, dieses ist immer der Länge 1
-  Dest.Write(b, sizeof(b));
-  // Hauptspiel
-  While Dest.position <> counter Do Begin
-    // Einlesen des Index
+  Try
+    mapper.CopyFrom(source, source.Size - source.Position);
+    setlength(buf, 0);
+    // Vorspiel
+    // Einlesen des 1. Index
     index := 0;
-    For i := 1 To BitCount(FDictionary.count) Do Begin
+    For i := 1 To BitCount(FDictionary.count - 1) Do Begin
       index := index Shl 1;
       If mapper.ReadBool Then
         index := index Or 1;
     End;
-    If Index >= FDictionary.count Then Begin
-      If Index > FDictionary.count Then Begin
-        // Diese Exception kommt natürlich nie, sie würde evtl. nur kommen, wenn die Quelldatei Fehlerhaft ist.
-        // Und da wir im Dictionary sehr viele Pointer geschichten haben, ist das hier ein Schutz
-        Raise EInvalidInputData.CreateFmt('DeCompress was called withInvalid Input Data. (Instance: %0:s)', [ClassName]);
+    // Auslesen des Elementes
+    element := FDictionary.Get(Index);
+    // Initialisieren des Puffers
+    setlength(buf, 1);
+    buf[0] := element[0];
+    b := buf[0];
+    // Schreiben des Ersten entpackten Elementes, dieses ist immer der Länge 1
+    Dest.Write(b, sizeof(b));
+    Size := Size - 1; // Ab jetzt die noch fehlenden Bytes
+    // Hauptspiel
+    While Size > 0 Do Begin
+      // Einlesen des Index
+      index := 0;
+      For i := 1 To BitCount(FDictionary.count) Do Begin
+        index := index Shl 1;
+        If mapper.ReadBool Then
+          index := index Or 1;
+      End;
+      If Index >= FDictionary.count Then Begin
+        If Index > FDictionary.count Then Begin
+          // Diese Exception kommt natürlich nie, sie würde evtl. nur kommen, wenn die Quelldatei Fehlerhaft ist.
+          // Und da wir im Dictionary sehr viele Pointer geschichten haben, ist das hier ein Schutz
+          Raise EInvalidInputData.CreateFmt('DeCompress was called with Invalid Input Data. (Instance: %0:s)', [ClassName]);
+        End
+        Else Begin
+          // Der Fall, dass wir auf ein Element zu greifen, das erst jetzt ins Dictionary aufgenommen wird
+          setlength(buf, high(buf) + 2);
+          buf[high(buf)] := Buf[0];
+          Setlength(Element, high(buf) + 1);
+          For k := 0 To high(buf) Do
+            Element[k] := Buf[k];
+        End;
       End
       Else Begin
-        // Der Fall, dass wir auf ein Element zu greifen, das erst jetzt ins Dictionary aufgenommen wird
+        // Auslesen des Elementes
+        element := FDictionary.Get(Index);
         setlength(buf, high(buf) + 2);
-        buf[high(buf)] := Buf[0];
-        Setlength(Element, high(buf) + 1);
-        For k := 0 To high(buf) Do
-          Element[k] := Buf[k];
+        buf[high(buf)] := element[0];
       End;
-    End
-    Else Begin
-      // Auslesen des Elementes
-      element := FDictionary.Get(Index);
-      setlength(buf, high(buf) + 2);
-      buf[high(buf)] := element[0];
+      // Das Element ins Wörterbuch aufnehmen
+      FDictionary.AddElement(buf);
+      setlength(buf, 0);
+      buf := Element;
+      If length(buf) > Size Then
+        Raise EInvalidInputData.CreateFmt('DeCompress was called with Invalid Input Data. (Instance: %0:s)', [ClassName]);
+      Size := Size - length(buf);
+      // Rausschreiben des Elementes
+      For k := 0 To High(buf) Do Begin
+        b := element[k];
+        Dest.Write(b, sizeof(b));
+      End;
     End;
-    // Das Element ins Wörterbuch aufnehmen
-    FDictionary.AddElement(buf);
-    setlength(buf, 0);
-    buf := Element;
-    // Rausschreiben des Elementes
-    For k := 0 To High(buf) Do Begin
-      b := element[k];
-      Dest.Write(b, sizeof(b));
-    End;
+  Finally
+    mapper.free;
   End;
   setlength(buf, 0);
-  mapper.free;
   FDictionary.clear;
 End;
 
@@ -644,8 +680,11 @@ Var
   f: TFilestream;
 Begin
   f := Tfilestream.create(Dest, FMCreate Or FMOpenWrite);
-  Compress(Source, f);
-  f.free;
+  Try
+    DeCompress(Source, f);
+  Finally
+    f.free;
+  End;
 End;
 
 Procedure TLZW.DeCompress(Source, Dest: String);
@@ -653,11 +692,15 @@ Var
   f1: TFilestream;
   f2: TFilestream;
 Begin
+  f2 := Nil;
   f1 := Tfilestream.create(Source, FMOpenRead);
-  f2 := Tfilestream.create(Dest, FMCreate Or FMOpenWrite);
-  DeCompress(f1, f2);
-  f1.free;
-  f2.Free;
+  Try
+    f2 := Tfilestream.create(Dest, FMCreate Or FMOpenWrite);
+    DeCompress(f1, f2);
+  Finally
+    f1.free;
+    f2.Free;
+  End;
 End;
 
 Procedure TLZW.DeCompress(Source: String; Const Dest: TStream);
@@ -665,8 +708,11 @@ Var
   f: TFilestream;
 Begin
   f := Tfilestream.create(Source, FMOpenRead);
-  DECompress(f, Dest);
-  f.free;
+  Try
+    DeCompress(f, Dest);
+  Finally
+    f.free;
+  End;
 End;
 
 End.
