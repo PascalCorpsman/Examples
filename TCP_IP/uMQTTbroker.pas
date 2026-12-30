@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uMQTTbroker.pas                                                 13.10.2023 *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -43,6 +43,16 @@
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Support for Unsubsciption                             *)
+(*               0.03 - FIX: packets longer than 127 bytes stopped the broker *)
+(*                      if they arrived in several parts                      *)
+(*                      FIX: more than one packet per receive event           *)
+(*                      FIX: events and login state were taken from the wrong *)
+(*                      client                                                *)
+(*                      FIX: payload of QoS 0 messages was always empty       *)
+(*                      FIX: SUBSCRIBE / UNSUBSCRIBE with more than one topic *)
+(*                      FIX: check length of all received fields              *)
+(*                      ADD: PUBREL (needed for QoS 2) and DISCONNECT         *)
+(*                      FIX: close connection on protocol errors              *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -141,7 +151,19 @@ Type
     Procedure HandleSubscribePacket(Clientindex: Integer; Const aPacket: TMQTTPacket);
     Procedure HandleUnSubscribePacket(Clientindex: Integer; Const aPacket: TMQTTPacket);
     Procedure HandlePublishPacket(Clientindex: Integer; Const aPacket: TMQTTPacket);
+    Procedure HandlePubRelPacket(Clientindex: Integer; Const aPacket: TMQTTPacket);
     Procedure HandlePingPacket(Clientindex: Integer; Const aPacket: TMQTTPacket);
+
+    (*
+     * Liest ab Offset einen String (2 Byte Länge + Inhalt) und setzt Offset dahinter
+     * False, wenn das Packet dafür zu kurz ist.
+     *)
+    Function ReadString(Const aPacket: TMQTTPacket; Var Offset: Integer; Out Value: String): Boolean;
+
+    (*
+     * Der Client hält sich nicht an das Protokoll, dann muss die Verbindung getrennt werden
+     *)
+    Procedure DropClient(Clientindex: Integer; Const Reason: String);
 
     Procedure Log(ClientID: integer; Const aValue: String);
   public
@@ -200,6 +222,10 @@ End;
 Destructor TMQTTBroker.Destroy;
 Begin
   If fconnection.Connected Then fconnection.Disconnect(true);
+  fconnection.OnAccept := Nil;
+  fconnection.OnDisconnect := Nil;
+  fconnection.OnReceive := Nil;
+  fconnection.OnError := Nil;
   // Connection is not owned -> so no fconnection.free; !
 End;
 
@@ -279,7 +305,7 @@ Begin
   End;
   // Wir müssen immer lesen, was der Socket gelesen hat, sonst wirds ganz unschön..
   BytesCount := aSocket.Get(Buffer[0], BuffSize);
-  While BytesCount <> 0 Do Begin
+  While BytesCount > 0 Do Begin
     // TODO: Das könnte man Performanter implementieren ...
     // Die Daten an den Aktuellen Lese Speicher anfügen
     aIndex := length(fClients[index].RecvBytes);
@@ -287,16 +313,20 @@ Begin
     For i := 0 To BytesCount - 1 Do Begin
       fClients[index].RecvBytes[aIndex + i] := Buffer[i];
     End;
-    BytesCount := aSocket.Get(Buffer[0], BuffSize);
-    // Nach jedem Lesen Versuchen wir ein MQTT Packet zu empfangen.
-    If TryExtractAPacket(index, aPacket) Then Begin
-      If fClients[high(fClients)].MQTTConnected Then Begin
+    // Nach jedem Lesen Versuchen wir MQTT Packete zu empfangen, es können auch mehrere auf einmal angekommen sein.
+    While TryExtractAPacket(index, aPacket) Do Begin
+      If fClients[index].MQTTConnected Then Begin
         HandlePacket(index, aPacket);
       End
       Else Begin
         HandleConnectPacket(index, aPacket);
       End;
+      index := SocketToindex(aSocket);
+      If index < 0 Then exit;
+      If aSocket.ConnectionStatus <> scConnected Then exit; // Die Verbindung wurde beim Behandeln getrennt
     End;
+    If aSocket.ConnectionStatus <> scConnected Then exit;
+    BytesCount := aSocket.Get(Buffer[0], BuffSize);
   End;
 End;
 
@@ -343,17 +373,17 @@ Begin
   RemainingLength := 0;
   Repeat
     If aPayloadStartIndex > high(fClients[Clientindex].RecvBytes) Then exit; // Die Länge der Remaining Bytes wurde noch nicht Vollständig eingelesen -> Raus
+    If aPayloadStartIndex > 4 Then Begin // Die Länge ist mit maximal 4 Bytes codiert
+      DropClient(Clientindex, 'invalid packet length');
+      exit;
+    End;
     EncodedByte := fClients[Clientindex].RecvBytes[aPayloadStartIndex];
     RemainingLength := RemainingLength + (EncodedByte And $7F) * Multiplier;
     Multiplier := Multiplier * 128;
-    If (Multiplier > 128 * 128 * 128) Then Begin
-      // TODO: ggf. könnte man hier auch einfach nur den ClientIndex Platt machen und alles Resetten ?
-      Raise exception.create('Error invalid multiplier.');
-    End;
     inc(aPayloadStartIndex); // Switch to next Byte
   Until ((EncodedByte And $80) = 0);
   // Nachricht vollständig empfangen ?
-  If length(fClients[Clientindex].RecvBytes) < RemainingLength + 2 Then exit;
+  If length(fClients[Clientindex].RecvBytes) < RemainingLength + aPayloadStartIndex Then exit;
   // Nachricht ist Vollständig -> Auslesen und den Empfangspuffer entsprechend verkürzen
   result := true;
   aPacket.ControlPacketType := (fClients[Clientindex].RecvBytes[0] Shr 4) And $F;
@@ -384,6 +414,13 @@ Procedure TMQTTBroker.HandleConnectPacket(Clientindex: Integer;
     fClients[Clientindex].Socket.Send(a[0], length(a));
   End;
 
+  Procedure RejectLogin(ReturnCode: uint8); // Nach einer Ablehnung muss der Server die Verbindung trennen
+  Begin
+    SendCONN_ACK(ReturnCode);
+    log(fClients[Clientindex].ID, 'Login rejected');
+    fClients[Clientindex].Socket.Disconnect(true);
+  End;
+
 Const
   ConnAccepted = 0;
   ConnUnacceptableProtocolVersion = 1;
@@ -407,10 +444,9 @@ Begin
   //                         ++ Protokol Level =<4>
   //                            ++ Connect Flags = (Will Retain, Will Flag, Clean Session)
   //                               +++++ =Keep Alive
-  If (Not aPacket.ControlPacketType = CPT_CONNECT) Or
+  If (aPacket.ControlPacketType <> CPT_CONNECT) Or
     (length(aPacket.Payload) < 10) Then Begin // Die Länge bis zu den Connect Flags schon mal vor Prüfen
-    SendCONN_ACK(ConnNotauthorized);
-    log(fClients[Clientindex].ID, 'Login rejected');
+    DropClient(Clientindex, 'first packet is not a valid connect request');
     exit;
   End;
   (*
@@ -422,21 +458,18 @@ Begin
     (aPacket.Payload[3] <> ord('Q')) Or
     (aPacket.Payload[4] <> ord('T')) Or
     (aPacket.Payload[5] <> ord('T')) Then Begin
-    SendCONN_ACK(ConnUnacceptableProtocolVersion);
-    log(fClients[Clientindex].ID, 'Login rejected');
+    RejectLogin(ConnUnacceptableProtocolVersion);
     exit;
   End;
   // Prüfen Protokol Level = 4
   If (aPacket.Payload[6] <> 4) Then Begin
-    SendCONN_ACK(ConnUnacceptableProtocolVersion);
-    log(fClients[Clientindex].ID, 'Login rejected');
+    RejectLogin(ConnUnacceptableProtocolVersion);
     exit;
   End;
   // Prüfen ob das Reserved Flag = 0
   ConnectFlags := aPacket.Payload[7];
   If (ConnectFlags And $01 <> 0) Then Begin
-    SendCONN_ACK(ConnNotauthorized);
-    log(fClients[Clientindex].ID, 'Login rejected');
+    RejectLogin(ConnNotauthorized);
     exit;
   End;
   KeepAlive := (aPacket.Payload[8] Shl 8) Or (aPacket.Payload[9]); // in S
@@ -444,29 +477,29 @@ Begin
   // The payload of the CONNECT Packet contains one or more length-prefixed fields, whose presence is determined by the flags in the variable header. These fields, if present, MUST appear in the order Client Identifier, Will Topic, Will Message, User Name, Password [MQTT-3.1.3-1].
   // TODO: die Payload könnte man auch auswerten ...
   SendCONN_ACK(ConnAccepted);
-  fClients[high(fClients)].MQTTConnected := true;
-  If assigned(OnAcceptMQTTClient) Then OnAcceptMQTTClient(self, fClients[high(fClients)].ID);
+  fClients[Clientindex].MQTTConnected := true;
+  If assigned(OnAcceptMQTTClient) Then OnAcceptMQTTClient(self, fClients[Clientindex].ID);
 End;
 
 Procedure TMQTTBroker.HandleSubscribePacket(Clientindex: Integer;
   Const aPacket: TMQTTPacket);
 Var
-  SubscriptionLen, PackageIdentifier: uint16;
+  PackageIdentifier: uint16;
 
   Subscribtion: String;
-  i: Integer;
+  Offset, cnt, i: Integer;
   a: Array Of Byte;
+  Results: Array Of Byte;
   q: TReturn;
 Begin
   //                            +++++= Package Subscribtion
   // Unknown package: 8 2 [31]: 00 0A 00 1A 77 61 74 65 72 6D 65 74 65 72 2F 63 74 72 6C 2F 66 6C 6F 77 5F 73 74 61 72 74 00
   // Unknown package: 8 2 [33]: 00 0B 00 1C 77 61 74 65 72 6D 65 74 65 72 2F 63 74 72 6C 2F 73 65 74 5F 70 72 65 76 61 6C 75 65 00
-  PackageIdentifier := aPacket.Payload[0] Shl 8 Or aPacket.Payload[1];
-  SubscriptionLen := aPacket.Payload[2] Shl 8 Or aPacket.Payload[3];
-  Subscribtion := '';
-  For i := 0 To SubscriptionLen - 1 Do Begin
-    Subscribtion := Subscribtion + chr(aPacket.Payload[4 + i]);
+  If length(aPacket.Payload) < 2 Then Begin
+    DropClient(Clientindex, 'invalid subscribe request');
+    exit;
   End;
+  PackageIdentifier := aPacket.Payload[0] Shl 8 Or aPacket.Payload[1];
   //  log(format('Subsribe: %0.4X : %s', [PackageIdentifier, Subscribtion]));
   // Subsribe: 0011 : watermeter/ctrl/flow_start
   // Subsribe: 0012 : watermeter/ctrl/set_prevalue
@@ -477,49 +510,78 @@ Begin
   // das "#" ist ein Wildcard -> damit kann dann quasi gefilter werden.
   // das "+" ist ein Wildcard -> damit kann dann quasi gefilter werden aber nur 1 Level, was auch immer das heist ...
 
-  If Not assigned(OnSubscribeRequest) Then Begin
-    Raise exception.create('Error, a client want to subsribe, but no callback is defined.');
-  End;
-  q := OnSubscribeRequest(self, fClients[Clientindex].ID, PackageIdentifier, Subscribtion);
+  // Es können mehrere Topics in einem Packet angefragt werden, zu jedem gehört noch 1 Byte QoS
+  Offset := 2;
+  Results := Nil;
+  Repeat
+    If (Not ReadString(aPacket, Offset, Subscribtion)) Or (Offset > high(aPacket.Payload)) Then Begin
+      DropClient(Clientindex, 'invalid subscribe request');
+      exit;
+    End;
+    inc(Offset); // Requested QoS
+    If assigned(OnSubscribeRequest) Then Begin
+      q := OnSubscribeRequest(self, fClients[Clientindex].ID, PackageIdentifier, Subscribtion);
+    End
+    Else Begin
+      // Eine Exception würde hier die Ereignisbehandlung von L-net dauerhaft blockieren
+      log(fClients[Clientindex].ID, 'Error, a client want to subsribe, but no callback is defined.');
+      q := rFailure;
+    End;
+    setlength(Results, length(Results) + 1);
+    // Add Result from Application
+    Case q Of
+      rQoS0: Results[high(Results)] := 0;
+      rQoS1: Results[high(Results)] := 1;
+      rQoS2: Results[high(Results)] := 2;
+      rFailure: Results[high(Results)] := $80;
+    End;
+  Until Offset > high(aPacket.Payload);
 
   // --> Verlangte Antwort SUBACK
   a := Nil;
-  setlength(a, 5);
+  setlength(a, 7 + length(Results));
   a[0] := CPT_SUBACK Shl 4;
-  a[1] := 3; // Länge der Payload
-  a[2] := (PackageIdentifier Shr 8) And $FF; // Repeat Package Subscribtion
-  a[3] := PackageIdentifier And $FF; // Repeat Package Subscribtion
-  // Add Result from Application
-  Case q Of
-    rQoS0: a[4] := 0;
-    rQoS1: a[4] := 1;
-    rQoS2: a[4] := 2;
-    rFailure: a[4] := $80;
-  End;
-  fClients[Clientindex].Socket.Send(a[0], length(a));
+  cnt := length(Results) + 2; // Länge der Payload, 7-Bit weise codiert
+  i := 1;
+  Repeat
+    a[i] := cnt And $7F;
+    cnt := cnt Shr 7;
+    If cnt <> 0 Then a[i] := a[i] Or $80;
+    inc(i);
+  Until cnt = 0;
+  a[i] := (PackageIdentifier Shr 8) And $FF; // Repeat Package Subscribtion
+  a[i + 1] := PackageIdentifier And $FF; // Repeat Package Subscribtion
+  move(Results[0], a[i + 2], length(Results));
+  fClients[Clientindex].Socket.Send(a[0], i + 2 + length(Results));
 End;
 
 Procedure TMQTTBroker.HandleUnSubscribePacket(Clientindex: Integer;
   Const aPacket: TMQTTPacket);
 Var
-  SubscriptionLen, PacketIdentifier: uint16;
+  PacketIdentifier: uint16;
   Subscribtion: String;
   a: Array Of Byte;
-  i: Integer;
+  Offset: Integer;
 Begin
-  // TODO: This is untested Code !
+  If length(aPacket.Payload) < 2 Then Begin
+    DropClient(Clientindex, 'invalid unsubscribe request');
+    exit;
+  End;
   PacketIdentifier := aPacket.Payload[0] Shl 8 Or aPacket.Payload[1];
-  SubscriptionLen := aPacket.Payload[2] Shl 8 Or aPacket.Payload[3];
-  Subscribtion := '';
-  For i := 0 To SubscriptionLen - 1 Do Begin
-    Subscribtion := Subscribtion + chr(aPacket.Payload[4 + i]);
-  End;
-  // TODO: The Filter is missing here, that follows the subscrition
-
-  If Not assigned(OnUnSubscribeRequest) Then Begin
-    Raise exception.create('Error, a client want to unsubsribe, but no callback is defined.');
-  End;
-  OnUnSubscribeRequest(self, fClients[Clientindex].ID, PacketIdentifier, Subscribtion);
+  // Es können mehrere Topics in einem Packet abgemeldet werden
+  Offset := 2;
+  Repeat
+    If Not ReadString(aPacket, Offset, Subscribtion) Then Begin
+      DropClient(Clientindex, 'invalid unsubscribe request');
+      exit;
+    End;
+    If assigned(OnUnSubscribeRequest) Then Begin
+      OnUnSubscribeRequest(self, fClients[Clientindex].ID, PacketIdentifier, Subscribtion);
+    End
+    Else Begin
+      log(fClients[Clientindex].ID, 'Error, a client want to unsubsribe, but no callback is defined.');
+    End;
+  Until Offset > high(aPacket.Payload);
   a := Nil;
   setlength(a, 4);
   a[0] := CPT_UNSUBACK Shl 4;
@@ -532,36 +594,41 @@ End;
 Procedure TMQTTBroker.HandlePublishPacket(Clientindex: Integer;
   Const aPacket: TMQTTPacket);
 Var
-  PackageIdentifier, NameLen: uint16;
+  PackageIdentifier: uint16;
   QoSLevel: byte;
   Retain, DUP: Boolean;
   Payload, Name: String;
-  i: Integer;
+  Offset: Integer;
   a: Array Of Byte;
 Begin
   a := Nil;
   dup := (aPacket.Flags And $08 = $08); // Wenn True, dann wurde das Packet wiederhohlt gesendet
   QoSLevel := (aPacket.Flags And $06) Shr 1; // 0, 1, 2 = valid, 3 = Fehler -> Abbruch der Verbindung !
   Retain := (aPacket.Flags And $01 = $01); // if true, than the server should store this value !
-  // Payload is: Topic Name, Packet Identifier
-  NameLen := (aPacket.Payload[0] Shl 8) Or aPacket.Payload[1];
-  Name := '';
-  For i := 0 To NameLen - 1 Do Begin
-    Name := name + chr(aPacket.Payload[2 + i]);
+  // Payload is: Topic Name, Packet Identifier (only if QoS > 0), Application Message
+  Offset := 0;
+  If (QoSLevel = 3) Or (Not ReadString(aPacket, Offset, Name)) Or
+    ((QoSLevel <> 0) And (Offset + 1 > high(aPacket.Payload))) Then Begin
+    DropClient(Clientindex, 'invalid publish request');
+    exit;
   End;
   //  Unknown package: 3 2 [31]: 00 11 77 61 74 65 72 6D 65 74 65 72 2F 73 74 61 74 75 73 00 21 54 61 6B 65 20 49 6D 61 67 65
   PackageIdentifier := 0;
   Payload := '';
   If QoSLevel In [1, 2] Then Begin
-    PackageIdentifier := (aPacket.Payload[NameLen + 2] Shl 8) Or aPacket.Payload[NameLen + 3];
-    For i := NameLen + 4 To high(aPacket.Payload) Do Begin
-      Payload := Payload + chr(aPacket.Payload[i]);
-    End;
+    PackageIdentifier := (aPacket.Payload[Offset] Shl 8) Or aPacket.Payload[Offset + 1];
+    Offset := Offset + 2;
   End;
-  If Not assigned(OnPublishRequest) Then Begin
-    Raise exception.create('Error, a client published a value, but no callback is defined.');
+  If Offset <= high(aPacket.Payload) Then Begin
+    setlength(Payload, length(aPacket.Payload) - Offset);
+    move(aPacket.Payload[Offset], Payload[1], length(Payload));
   End;
-  OnPublishRequest(self, fClients[Clientindex].ID, Name, Payload, DUP, Retain);
+  If assigned(OnPublishRequest) Then Begin
+    OnPublishRequest(self, fClients[Clientindex].ID, Name, Payload, DUP, Retain);
+  End
+  Else Begin
+    log(fClients[Clientindex].ID, 'Error, a client published a value, but no callback is defined.');
+  End;
   // Berechnen der Antwort
   Case QoSLevel Of
     0: Begin
@@ -576,7 +643,6 @@ Begin
         fClients[Clientindex].Socket.Send(a[0], length(a));
       End;
     2: Begin // PUBREC
-        log(fClients[Clientindex].ID, 'Nicht sicher ob das so richtig ist ..');
         setlength(a, 4);
         a[0] := CPT_PUBREC Shl 4;
         a[1] := 2;
@@ -585,6 +651,25 @@ Begin
         fClients[Clientindex].Socket.Send(a[0], length(a));
       End;
   End;
+End;
+
+Procedure TMQTTBroker.HandlePubRelPacket(Clientindex: Integer;
+  Const aPacket: TMQTTPacket);
+Var
+  a: Array Of byte;
+Begin
+  // 2. Teil von QoS 2: PUBLISH -> PUBREC -> PUBREL -> PUBCOMP
+  If length(aPacket.Payload) < 2 Then Begin
+    DropClient(Clientindex, 'invalid pubrel');
+    exit;
+  End;
+  a := Nil;
+  setlength(a, 4);
+  a[0] := CPT_PUBCOMP Shl 4;
+  a[1] := 2;
+  a[2] := aPacket.Payload[0]; //Packet Identifier MSB
+  a[3] := aPacket.Payload[1]; //Packet Identifier LSB
+  fClients[Clientindex].Socket.Send(a[0], length(a));
 End;
 
 Procedure TMQTTBroker.HandlePingPacket(Clientindex: Integer;
@@ -599,8 +684,33 @@ Begin
   a[1] := 0;
   fClients[Clientindex].Socket.Send(a[0], length(a));
   If Assigned(OnPingEvent) Then Begin
-    OnPingEvent(self, fClients[high(fClients)].ID);
+    OnPingEvent(self, fClients[Clientindex].ID);
   End;
+End;
+
+Function TMQTTBroker.ReadString(Const aPacket: TMQTTPacket;
+  Var Offset: Integer; Out Value: String): Boolean;
+Var
+  len: Integer;
+Begin
+  result := false;
+  Value := '';
+  If Offset + 2 > length(aPacket.Payload) Then exit;
+  len := (aPacket.Payload[Offset] Shl 8) Or aPacket.Payload[Offset + 1];
+  Offset := Offset + 2;
+  If Offset + len > length(aPacket.Payload) Then exit;
+  If len > 0 Then Begin
+    setlength(Value, len);
+    move(aPacket.Payload[Offset], Value[1], len);
+  End;
+  Offset := Offset + len;
+  result := true;
+End;
+
+Procedure TMQTTBroker.DropClient(Clientindex: Integer; Const Reason: String);
+Begin
+  Log(fClients[Clientindex].ID, 'Drop client due to ' + Reason);
+  fClients[Clientindex].Socket.Disconnect(true); // Das OnDisconnect Event kommt dann von L-net
 End;
 
 Procedure TMQTTBroker.HandlePacket(Clientindex: Integer;
@@ -620,7 +730,7 @@ Begin
     CPT_PUBLISH: HandlePublishPacket(Clientindex, aPacket);
     //    CPT_PUBACK: -- Das Gibts auf dem Server gar nicht ist ja eine Antwort
     //    CPT_PUBREC: -- Das Gibts auf dem Server gar nicht ist ja eine Antwort
-    //    CPT_PUBREL: -- Das Gibts auf dem Server gar nicht ist ja eine Antwort
+    CPT_PUBREL: HandlePubRelPacket(Clientindex, aPacket);
     //    CPT_PUBCOMP:
     CPT_SUBSCRIBE: HandleSubscribePacket(Clientindex, aPacket);
     //    CPT_SUBACK: -- Das Gibts auf dem Server gar nicht ist ja eine Antwort
@@ -628,7 +738,7 @@ Begin
     //    CPT_UNSUBACK: -- Das Gibts auf dem Server gar nicht ist ja eine Antwort
     CPT_PINGREQ: HandlePingPacket(Clientindex, aPacket);
     //    CPT_PINGRESP: -- Das Gibts auf dem Server gar nicht ist ja eine Antwort
-    //    CPT_DISCONNECT:
+    CPT_DISCONNECT: fClients[Clientindex].Socket.Disconnect(true); // Der Client meldet sich ordentlich ab
     //  CPT_RESERVED = 15;
   Else Begin
       // Alles was wir nicht kennen wird raus geloggt
