@@ -99,9 +99,11 @@ Begin
    * History: 0.01 = Initialversion (Server)
    *          0.02 = More infos in Server mode
    *                 Initialversion (CLient)
+   *          0.03 = FIX: Access violation, if a POST request has no JSON body
+   *                 FIX: an error of a single client did stop the server
    *
    *)
-  caption := 'Rest Api, Demo ver. 0.02 by Corpsman';
+  caption := 'Rest Api, Demo ver. 0.03 by Corpsman';
   edit1.text := '8080'; // weitere "Typische" 3000, 5000, 8888 – ebenfalls gängig für lokale Tests
   edit2.text := '127.0.0.1';
   edit3.text := '8080'; // weitere "Typische" 3000, 5000, 8888 – ebenfalls gängig für lokale Tests
@@ -160,7 +162,12 @@ End;
 
 Procedure TForm1.LTCPComponent1Error(Const msg: String; aSocket: TLSocket);
 Begin
-  // Egal wer, bei einem Fehler wird alles Platt gemacht.
+  // Der Fehler betrifft nur einen Clienten, der Server läuft weiter
+  If assigned(RestServer) And LTCPComponent1.Connected Then Begin
+    Memo1.Append('Error: ' + msg);
+    exit;
+  End;
+  // Sonst, bei einem Fehler wird alles Platt gemacht.
   showmessage(msg);
   If assigned(RestServer) Then RestServer.free;
   RestServer := Nil;
@@ -198,11 +205,12 @@ End;
 
 Function TForm1.PostCMD(Sender: TObject; Const aPath: String;
   Const aContent: TJSONObj): TPostResult;
+Var
+  s: String;
 Begin
-  Memo1.Append(
-    'PostCMD: ' + aPath + LineEnding +
-    aContent.ToString('')
-    );
+  s := '';
+  If assigned(aContent) Then s := aContent.ToString(''); // Nil, wenn der Client keinen Body gesendet hat
+  Memo1.Append('PostCMD: ' + aPath + LineEnding + s);
   // Always accept with no responce ;)
   result.HTTPCode := 204;
   result.Content := Nil;
