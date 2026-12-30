@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uYearGrid                                                       ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -23,6 +23,7 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: OnDayClick was called by a click on the captions *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -34,7 +35,7 @@ Unit uYearGrid;
 Interface
 
 Uses
-  Classes, SysUtils, Grids, Graphics;
+  Classes, SysUtils, Controls, Grids, Graphics;
 
 Type
 
@@ -45,6 +46,7 @@ Type
   TYearGrid = Class(TStringGrid)
   private
     fYear: integer;
+    fCaptionClicked: Boolean; // True, while the mouse is pressed on a fixed cell
     fUserPrepareCanvas: TOnPrepareCanvasEvent;
     Function getPrepareCanvas: TOnPrepareCanvasEvent;
     Procedure setPrepareCanvas(AValue: TOnPrepareCanvasEvent);
@@ -54,6 +56,8 @@ Type
 
   protected
     Procedure Click; override;
+    Procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+    Procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
     Procedure DoOnResize; override;
 
   public
@@ -88,6 +92,7 @@ Var
   d, m, y: word;
 Begin
   Inherited Create(AOwner);
+  fCaptionClicked := false;
   Options := Options - [goRangeSelect];
   fUserPrepareCanvas := Nil;
   DecodeDate(now, y, m, d);
@@ -169,13 +174,27 @@ Var
   m, d: LongInt;
 Begin
   Inherited Click;
-  If assigned(OnDayClick) Then Begin
+  If assigned(OnDayClick) And Not fCaptionClicked Then Begin
     m := Selection.top;
     d := Selection.Left;
     If DayExistsInYear(m, d) Then Begin
       OnDayClick(self, fYear, m, d);
     End;
   End;
+End;
+
+Procedure TYearGrid.MouseDown(Button: TMouseButton; Shift: TShiftState; X,
+  Y: Integer);
+Begin
+  fCaptionClicked := MouseToGridZone(X, Y) <> gzNormal;
+  Inherited MouseDown(Button, Shift, X, Y);
+End;
+
+Procedure TYearGrid.MouseUp(Button: TMouseButton; Shift: TShiftState; X,
+  Y: Integer);
+Begin
+  Inherited MouseUp(Button, Shift, X, Y);
+  fCaptionClicked := false;
 End;
 
 Procedure TYearGrid.DoOnResize;
