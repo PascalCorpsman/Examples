@@ -23,7 +23,7 @@ FaceIndex property - Integer;
   A value between 0 and 53 inclusive, identifying which playing card
   face image to display when Show = soFace. 
 
-  0 represents the red Joker, and 53 the black joker.
+  0 represents the black Joker, and 53 the red joker.
   1 to 13 represent ace, two, three .. king of clubs; 14..26 are
   diamonds; 27 to 39 are hearts; 40 to 52 are spades.
 
@@ -104,14 +104,16 @@ function AddBack(Bitmap: TBitmap): Integer;
 function LoadTool(const Filename: string): Integer;
 
   Similar to AddTool, this will load a bitmap file for use as a
-  tool image, and return the Index to that image. Again the bitmap
-  will not be freed until the application terminates.
+  tool image, and return the Index to that image, or -1 if the file
+  could not be loaded. Again the bitmap will not be freed until the
+  application terminates.
 
 function LoadBack(const Filename: string): Integer;
 
   Similar to AddBack, this will load a bitmap file for use as a
-  back image, and return the Index to that image. Again the bitmap
-  will not be freed until the application terminates.
+  back image, and return the Index to that image, or -1 if the file
+  could not be loaded. Again the bitmap will not be freed until the
+  application terminates.
 
 Global Functions
 ================

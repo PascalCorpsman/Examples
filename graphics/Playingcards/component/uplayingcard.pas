@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uplayingcard.pas                                                25.04.2011 *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -25,6 +25,8 @@
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Enable Click method                                   *)
+(*               0.03 - FIX: Suit of the jokers, if set by FaceIndex          *)
+(*                      FIX: result of Load*, if the file is not readable     *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uplayingcard;
@@ -180,6 +182,7 @@ Function LoadCardTool(Const Filename: String): Integer;
 Var
   Bitmap: TBitmap;
 Begin
+  Result := -1;
   Bitmap := TBitmap.Create;
   Try
     Bitmap.LoadFromFile(Filename);
@@ -210,6 +213,7 @@ Function LoadCardBack(Const Filename: String): Integer;
 Var
   Bitmap: TBitmap;
 Begin
+  Result := -1;
   Bitmap := TBitmap.Create;
   Try
     Bitmap.LoadFromFile(Filename);
@@ -340,12 +344,12 @@ Begin
     Case FFaceIndex Of
       0: Begin
           FValue := 0;
-          If (FSuit = 0) Or (FSuit = 3) Then
+          If (FSuit <> 0) And (FSuit <> 3) Then
             FSuit := 0;
         End;
       53: Begin
           FValue := 0;
-          If (FSuit = 1) Or (FSuit = 2) Then
+          If (FSuit <> 1) And (FSuit <> 2) Then
             FSuit := 1;
         End;
     Else
