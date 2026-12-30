@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uSQL_Helper.pas                                                 01.10.2022 *)
 (*                                                                            *)
-(* Version     : 0.03                                                         *)
+(* Version     : 0.04                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -25,6 +25,10 @@
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Add GetTypeOfTableColumn                              *)
 (*               0.03 - Add TableExists                                       *)
+(*               0.04 - FIX detection of strings with mixed ' and "           *)
+(*                      FIX comment at the end of a query was not removed     *)
+(*                      FIX ExportTableContent: ' in values, NULL,            *)
+(*                          decimal separator of numeric columns              *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -110,7 +114,7 @@ Begin
   result := '';
   i := 1;
   While i <= length(value) Do Begin
-    If value[i] = '+' Then Begin
+    If (value[i] = '+') And (i < length(value)) Then Begin
       Case value[i + 1] Of
         '0': result := result + #10;
         '1': result := result + '"';
@@ -140,17 +144,17 @@ Begin
   instring2 := false; // ' Kommentare
   i := 1;
   j := -1;
-  While i < length(result) Do Begin
+  While i <= length(result) Do Begin
     If j = -1 Then Begin
-      If result[i] = '"' Then Begin // Die String Erkennung, darf in Kommentaren nicht getriggert werden.
+      If (result[i] = '"') And (Not instring2) Then Begin // Die String Erkennung, darf in Kommentaren nicht getriggert werden.
         instring := Not instring;
       End;
-      If result[i] = '''' Then Begin // Die String Erkennung, darf in Kommentaren nicht getriggert werden.
+      If (result[i] = '''') And (Not instring) Then Begin // Die String Erkennung, darf in Kommentaren nicht getriggert werden.
         instring2 := Not instring2;
       End;
       If (Not instring) And (Not instring2) Then Begin
         // Start eines Kommentars
-        If (result[i] = '-') And (result[i + 1] = '-') Then Begin
+        If (i < length(result)) And (result[i] = '-') And (result[i + 1] = '-') Then Begin
           // Wir haben den Begin eines Kommentars gefunden
           j := i;
         End;
@@ -218,10 +222,10 @@ Begin
   t := '';
   Try
     For i := 1 To length(aText) Do Begin
-      If aText[i] = '"' Then Begin // Die String Erkennung
+      If (aText[i] = '"') And (Not instring2) Then Begin // Die String Erkennung
         instring := Not instring;
       End;
-      If aText[i] = '''' Then Begin // Die String Erkennung
+      If (aText[i] = '''') And (Not instring) Then Begin // Die String Erkennung
         instring2 := Not instring2;
       End;
       t := t + aText[i];
@@ -408,11 +412,14 @@ Begin
     For i := 0 To SQLQuery.Fields.Count - 1 Do Begin
       If i <> 0 Then data := data + ', ';
       // Fließkomma Zahlen müssen "englisch" exportiert werden !
-      If SQLQuery.Fields[i].DataType = ftFloat Then Begin
+      If SQLQuery.Fields[i].IsNull Then Begin
+        data := data + 'NULL';
+      End
+      Else If SQLQuery.Fields[i].DataType In [ftFloat, ftCurrency, ftBCD, ftFMTBcd] Then Begin
         data := data + FloatToStr(SQLQuery.Fields[i].AsFloat, defformat);
       End
       Else Begin
-        data := data + '''' + SQLQuery.Fields[i].AsString + '''';
+        data := data + '''' + StringReplace(SQLQuery.Fields[i].AsString, '''', '''''', [rfReplaceAll]) + '''';
       End;
     End;
     res.add(Prefix + data + ');');
