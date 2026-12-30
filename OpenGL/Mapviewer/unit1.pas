@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* umapviewer demo                                                 ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -24,6 +24,7 @@
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Switch to shader rendering by default                 *)
+(*               0.03 - FIX: direction (N/S, E/W) for coordinates in ]-1 .. 0[*)
 (*                                                                            *)
 (******************************************************************************)
 Unit Unit1;
@@ -136,7 +137,7 @@ Var
 Begin
   DecodeKoordinate(coord, a, b, c);
   p := Prefix[1];
-  If strtoint(a) < 0 Then
+  If Coord < 0 Then // a ist bei -1 < Coord < 0 auch 0 und hat dann kein Vorzeichen
     p := Prefix[2];
   result := p + format(' %d° %0.2d.%0.3d', [abs(strtoint(a)), abs(strtoint(b)), abs(strtoint(c))]);
 End;
