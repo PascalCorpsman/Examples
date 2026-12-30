@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* MCP Demo                                                        30.11.2026 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -25,6 +25,8 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: set_device_state always answered with an empty   *)
+(*                      text                                                  *)
 (*                                                                            *)
 (******************************************************************************)
 Unit Unit1;
@@ -199,7 +201,7 @@ Begin
   fMCPServer := TMCPServer.Create(LTCPComponent1);
   info.Name := 'MCP Demo Server';
   info.Title := 'MCP Home Assist demo server';
-  info.Version := '0.01';
+  info.Version := '0.02';
 
   fMCPServer.RegisterTool('get_home_devices',
     'Returns all rooms and devices in the smart home. Call this tool first whenever you need a device ID or do not know which devices exist.',
@@ -359,12 +361,11 @@ Begin
   jn := TJSONNode.Create;
   result.Successfully := SetDeviceState(device_id.Value, state.Value);
   If result.Successfully Then Begin
-    erg := '';
+    erg := 'Erfolg: ' + device_id.Value + ' wurde ' + BoolToStr(lowercase(state.Value) = 'true', 'eingeschaltet.', 'ausgeschaltet.');
   End
   Else Begin
-    erg := '';
+    erg := 'Fehler: Unbekannte ID ' + device_id.Value + '. Bitte erst get_home_devices aufrufen.';
   End;
-  //erg := BoolToStr(,'Erfolg', 'Fehler);
   jn.AddObj(TJSONValue.Create('type', 'text', true));
   jn.AddObj(TJSONValue.Create('text', Erg, true));
   result.Content.AddObj(jn);
