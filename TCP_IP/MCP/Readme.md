@@ -30,10 +30,9 @@ No additional MCP library is required.
 ## Usage
 
 1. Install the `lnetvisual` package in Lazarus and open [MCP_demo.lpi](MCP_demo.lpi).
-2. If Lazarus reports missing units, correct the old `DatenSteuerung` paths in the project inspector to `../../data_control`. The unit search paths must include `..` and `../../data_control`.
-3. Build and run the application. The server starts automatically on port `8000`.
-4. Connect an MCP client supporting HTTP to `http://localhost:8000/mcp`.
-5. Ask the client to list the home devices, then switch a device on or off. Devices can also be toggled directly in the application.
+2. Build and run the application. The server starts automatically on port `8000`.
+3. Connect an MCP client supporting HTTP to `http://localhost:8000/mcp`.
+4. Ask the client to list the home devices, then switch a device on or off. Devices can also be toggled directly in the application.
 
 ## Testing with VS Code
 

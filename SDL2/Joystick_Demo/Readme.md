@@ -1,6 +1,6 @@
 # SDL2 Joystick demo
 
-This Demo shows how to get access to a joystick using sd2.pas.
+This Demo shows how to get access to a joystick using sdl2.pas.
 
 ![](preview.png)
 

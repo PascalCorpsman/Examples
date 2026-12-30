@@ -1,8 +1,8 @@
 # Introduction
-This Repository collects a lot of usefull and mostly not trivial examples that can be used to start a own application.
+This Repository collects a lot of useful and mostly not trivial examples that can be used to start an own application.
 
 ## ! Attention !
-If you get a "could not find" error when compiling the examples, this could be caused by the directory name change during translation and uploading into this repository. Add the missing file's by hand with the project inspector from the IDE.
+If you get a "could not find" error when compiling the examples, this could be caused by the directory name change during translation and uploading into this repository. Add the missing files by hand with the project inspector from the IDE.
 
 ## Overview
 Shows the dependencies of the demos to the external libraries (see [dependencies](#Dependencies) how to get to the missing code).
@@ -17,12 +17,12 @@ Collection of classes and examples that are mainly related to OpenGL implementat
 | --- | --- |
 | [Clear_Engine](OpenGL/0_Clear_Engine) | Basic Example that shows the minimum needed to create a OpenGL application |
 | [Animation_Editor](OpenGL/Animation_Editor) | Editor to create and edit .ani files |
-| [Mapviewer](OpenGL/Mapviewer) | Include Google maps into your own application using OpenGL as render engine. Chaches maptiles on local drive for offline use. |
+| [Mapviewer](OpenGL/Mapviewer) | Include Google maps into your own application using OpenGL as render engine. Caches maptiles on local drive for offline use. |
 | umapviewer.pas | LCL-Component to make google mapviewer in OpenGL possible |
 | uopengl_animation.pas | Class to load and render .ani files (see Animation_Editor) |
-| uopengl_ascii_font.pas | DOS-stile ASCII-Font to easily show texts in OpenGL windows |
+| uopengl_ascii_font.pas | DOS-style ASCII-Font to easily show texts in OpenGL windows |
 | uopengl_camera.pas | Helper class to correct set OpenGL modelview matrix in a scene |
-| uopengl_font_common.pas | Anchestorclass for TOpenGL_TrueType_Font and TOpenGL_ASCII_Font |
+| uopengl_font_common.pas | Ancestorclass for TOpenGL_TrueType_Font and TOpenGL_ASCII_Font |
 | uopengl_graphikengine.pas | Class to load and render graphics into the OpenGL window |
 | uopengl_legacychecker.pas | unit that helps finding "invalid" legacy calls when using modern OpenGL v3.3 |
 | uopengl_partikelengine.pas | Class to render thousands of particle graphics into the OpenGL window |
@@ -46,13 +46,14 @@ Collection of classes and examples that are mainly related to Serial and Network
 | Example | Description |
 | --- | --- |
 | [MCP](TCP_IP/MCP) | Smart home demo that exposes devices to LLM clients via the Model Context Protocol (MCP) |
-| [MQTT_Broker](TCP_IP/MQTT_Broker) | Shows a implementation of uMQTTbroker.pas (only publish / subscibe no evaluations) |
+| [MQTT_Broker](TCP_IP/MQTT_Broker) | Shows a implementation of uMQTTbroker.pas (only publish / subscribe no evaluations) |
 | [MQTT_Publisher](TCP_IP/MQTT_Publisher) | Demo that can send MQTT Publish messages to a given IP-Address (no security login) |
 | [Rest](TCP_IP/Rest) | Demo to show capabilities of urest.pas |
 | [Modbus_Client](TCP_IP/Modbus_Client) | Application to emulate a MODBUS-Slave device |
 | [Modbus_Diagnostic](TCP_IP/Modbus_Diagnostic) | Shows a implementation for the MODBUS RTU, MODBUS-TCP and MODBUS-TCP RTU version, use to detect address offset and encoding of the MODBUS SLAVE |
 | [Send_get_file](TCP_IP/Send_get_file) | Demo to transmit a file between server and client with a TCP-IP connection using L-Net |
 | [Socket_lNet](TCP_IP/Socket_lNet) | Demo application that shows how to establish a TCP-IP connection with L-Net |
+| [Socket_Synapse](TCP_IP/Socket_Synapse) | Same as Socket_lNet, but uses usynapsecomponents.pas (supports SSL) |
 | uMQTTbroker.pas | a simpliest MQTT broker, only capable of receiving publishing clients (need L-Net) |
 | uchunkmanager.pas | Server / Client component to send packages of data through a TCP-IP connection (need L-Net) |
 | uhtml.pas | HTML-DOM parser |
@@ -93,7 +94,7 @@ Collection of classes and examples corresponding to data processing, math and co
 | [JSON_Analyzer](data_control/JSON_Analyzer) | demo application for uJSON.pas |
 | [lazcomment](data_control/lazcomment) | designtime component to comment / uncomment code inside the IDE |
 | [LZW](data_control/LZW) | demo application for uLZW.pas (Lempel-Ziv-Welch algorithm) |
-| [Multi_Langual](data_control/Multi_Langual) | demo application for ulangual.pas |
+| [Multi_Langual](data_control/Multi_Langual) | demo application for ulanguage.pas |
 | [Quadtree](data_control/QuadTree) | unit tests for uquadtree.pas |
 | [Quaternion](data_control/Quaternion) | unit tests for uquaternion.pas |
 | [StableIndexVector](data_control/StableIndexVector) | unit tests for ustableindexvector.pas |
@@ -105,7 +106,7 @@ Collection of classes and examples corresponding to data processing, math and co
 | ucomplex.pas | Basic component to do calculations with complex numbers |
 | ucrc.pas | Generic crc calculation class |
 | udomxml.pas | generic xml parser |
-| ueventer.pas| class toc reate events for components that are not derived from LCL-Components |
+| ueventer.pas | class to create events for components that are not derived from LCL-Components |
 | ufifo.pas | generic first in first out class |
 | ufilo.pas | generic first in last out class |
 | ugenmathcalc.pas | generic parser / solver for binary and unary operands (typically used to parse mathematical formulas) |
@@ -115,11 +116,11 @@ Collection of classes and examples corresponding to data processing, math and co
 | ulanguage.pas | engine for multilanguage support |
 | ulogger.pas | general data logging framework to be included into own application | 
 | umathsolver.pas | String solver for mathematical expressions like "1+2 shl 3" (need MP-Arith) | 
-| uuncommenter.pas | class to rulebased remove text from text (e.g. when parsing source code) | 
+| uncommenter.pas | class to rulebased remove text from text (e.g. when parsing source code) | 
 | uneuralnetwork.pas | generic neural network implementation (not performant but simple) |
 | uquadtree.pas | generic quadtree class |
 | uquaternion.pas | library to do math with quaternions |
-| usqlite_helper.pas | helper routines to access to SQLLite3 databases (needs SQLDBLaz package) |
+| usqlite_helper.pas | helper routines to access to SQLite3 databases (needs SQLDBLaz package) |
 | ustableindexvector.pas | class to allocate / deallocate and find elements in a array with O(1) complexity |
 | utokenizer.pas | generic lexer class to lex strings into tokens |
 | uuart.pas | thread based wrapper for synaser.pas (see Synapse) |
