@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* TSimpleChart                                                    01.12.2022 *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Corpsman                                                     *)
 (*                                                                            *)
@@ -27,6 +27,9 @@
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Add ability to "work" with series                     *)
 (*                      FIX: Achsis unit was not rendered                     *)
+(*               0.03 - FIX: Labels of the x-axis if x does not start at 0    *)
+(*                      FIX: Y-Ticks were rendered in grid color              *)
+(*                      FIX: AV after free of a series set by Series[]        *)
 (*                                                                            *)
 (******************************************************************************)
 Unit usimplechart;
@@ -255,13 +258,9 @@ Begin
       tickx := Rect.Right - TickLen;
     End;
     // Y-Ticks Rendern immer von TickX bis TickX + TickLen;
-    canvas.Pen.Color := SeriesColor;
-    canvas.Pen.Width := 1;
     dy := (Dim.MaxY - dim.MinY) / 10;
     For i := 1 To 9 Do Begin
       p := Convert(dim, rect, v2(0, Dim.MinY + dy * i));
-      Canvas.MoveTo(tickx, p.Y);
-      Canvas.LineTo(tickx + TickLen, p.Y);
       If GridColor <> clNone Then Begin
         canvas.pen.Width := 1;
         canvas.pen.Color := GridColor;
@@ -270,6 +269,11 @@ Begin
         canvas.LineTo(rect.Right, p.y);
         Canvas.Pen.Style := psSolid;
       End;
+      // Nach dem Grid, sonst übermalt dieses den Tick
+      canvas.Pen.Color := SeriesColor;
+      canvas.Pen.Width := 1;
+      Canvas.MoveTo(tickx, p.Y);
+      Canvas.LineTo(tickx + TickLen, p.Y);
     End;
   End;
   // Die eigentliche Kurve
@@ -330,7 +334,10 @@ End;
 
 Procedure TSimpleChart.SetSeries(Index: integer; AValue: TSeries);
 Begin
+  If fSeries[Index] = AValue Then exit;
+  fSeries[Index].fOwner := Nil;
   fSeries[Index] := AValue;
+  fSeries[Index].fOwner := self;
 End;
 
 Constructor TSimpleChart.Create;
@@ -458,7 +465,7 @@ Begin
 
   // Die X-Achse
   For i := 0 To 9 Do Begin
-    p := Convert(dim, RenderRect, v2(i * dx, dim.miny));
+    p := Convert(dim, RenderRect, v2(dim.MinX + i * dx, dim.miny));
     If i <> 0 Then Begin
       b.Canvas.Pen.Width := 1;
       b.Canvas.Pen.Color := clBlack;
@@ -474,7 +481,7 @@ Begin
         b.Canvas.Pen.Style := psSolid;
       End;
     End;
-    RenderNumOnPos(p, i * dx, b.Canvas);
+    RenderNumOnPos(p, dim.MinX + i * dx, b.Canvas);
   End;
   tw := b.Canvas.TextWidth(Format(XAXis.MarkFormat, [dim.MaxX]));
   p := Convert(dim, RenderRect, v2(dim.MaxX, dim.miny));
