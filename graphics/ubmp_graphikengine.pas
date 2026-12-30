@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ubmp_graphikengine.pas                                          ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -24,6 +24,9 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: LoadAlphaGraphik returned Nil for new images     *)
+(*                      FIX: LoadAlphaGraphik ignored images, if the name was *)
+(*                           part of an already existing one                  *)
 (*                                                                            *)
 (******************************************************************************)
 Unit ubmp_graphikengine;
@@ -157,8 +160,15 @@ Function TBMP_GraphicEngine.LoadAlphaGraphik(Const Bitmap: TBitmap;
   ImageName: String): Tbitmap;
 Var
   b: Tbitmap;
+  i: Integer;
 Begin
-  result := find(ImageName, false);
+  // Find sucht auch nach Teilstrings, hier muss der Name genau passen
+  result := Nil;
+  For i := 0 To high(Fimages) Do
+    If Fimages[i].Name = lowercase(ImageName) Then Begin
+      result := Fimages[i].Image;
+      break;
+    End;
   If Not assigned(result) Then Begin
     b := TBitmap.Create;
     b.Width := bitmap.Width;
@@ -170,6 +180,7 @@ Begin
     setlength(Fimages, high(Fimages) + 2);
     Fimages[high(Fimages)].Image := b;
     Fimages[high(Fimages)].Name := lowercase(ImageName);
+    result := b;
   End;
 End;
 
