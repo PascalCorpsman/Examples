@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* TChunkmanager                                                   03.06.2015 *)
 (*                                                                            *)
-(* Version     : 0.17                                                         *)
+(* Version     : 0.18                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -43,6 +43,15 @@
 (*               0.15 - Fix AV on client disconnect                           *)
 (*               0.16 - Disconnect socket instead of raising AV on error      *)
 (*               0.17 - support new ulogger.pas                               *)
+(*               0.18 - Fix: An exception in OnReceivedChunk did not reset    *)
+(*                      the receive buffer                                    *)
+(*                      Fix: Stack overflow, when sending many queued chunks  *)
+(*                      Fix: AV, when Disconnect is called during OnError, or *)
+(*                      if nothing is connected                               *)
+(*                      Fix: Size of chunks >= 4GB                            *)
+(*                      Fix: Missing OnDisconnect (and memleak), if the       *)
+(*                      connection breaks during sending of queued chunks     *)
+(*                      Fix: Missing LogLeave calls                           *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uChunkmanager;
@@ -147,9 +156,9 @@ Type
     Procedure AddChunkForSendToSocketQueue(aSocket: TLSocket; UserDefinedID: integer; Const Data: TStream);
 
     (*
-     * Beginnt das Senden des ersten Elementes in der Warteschlange
+     * Sendet so viel aus der Warteschlange, wie der Socket gerade annimmt
      *)
-    Procedure StartSendChunk(aSocket: TLSocket);
+    Procedure SendQueue(aSocket: TLSocket);
 
     (*
      * trennt einen Socket und ruft wenn möglich noch OnError mit msg auf
@@ -280,9 +289,42 @@ Type
     UID: integer; // Unique ID, bestimmt durch den Chunk Manager
     Queue: TSendDataQueue; // Warteschlange mit Anstehenden Packeten zum Versenden
     RecvBuf: TRecvBuf; // Aktueller Empfangspuffer
+    UseCount: integer; // > 0, solange SendQueue / OnReceive mit den Daten arbeiten
+    Detached: Boolean; // True, wenn der Socket während dessen abgemeldet wurde
   End;
 
   PUserData = ^TUserData;
+
+(*
+ * Berechnet den Header zu send^.UserDefinedID und send^.Data
+ *)
+
+Procedure InitSendHeader(send: PSendData);
+Var
+  i, j, d: integer;
+  k: int64;
+Begin
+{$IFDEF UseMagicHeader}
+  send^.HeaderBytes[0] := magicHeader[0];
+  send^.HeaderBytes[1] := magicHeader[1];
+  send^.HeaderBytes[2] := magicHeader[2];
+  send^.HeaderBytes[3] := magicHeader[3];
+  d := 4;
+{$ELSE}
+  d := 0;
+{$ENDIF}
+  i := send^.UserDefinedID;
+  For j := 0 To 3 Do Begin
+    send^.HeaderBytes[j + d] := i And $FF;
+    i := i Shr 8;
+  End;
+  k := send^.Data.Size;
+  For j := 0 To 7 Do Begin
+    send^.HeaderBytes[j + 4 + d] := k And $FF;
+    k := k Shr 8;
+  End;
+  send^.HeaderPos := 0; // Initialisieren, dass der Header noch nicht gesendet wurde
+End;
 
   { TChunkManager }
 
@@ -334,6 +376,15 @@ Begin
 End;
 
 Procedure TChunkManager.OnCanSend(aSocket: TLSocket);
+Begin
+  SendQueue(aSocket);
+  // Bricht die Verbindung beim Senden ab, dann ruft lNet nur OnError, aber nie OnDisconnect auf.
+  If assigned(aSocket.UserData) And (aSocket.ConnectionStatus = scNone) Then Begin
+    OnDisconnect(aSocket);
+  End;
+End;
+
+Procedure TChunkManager.SendQueue(aSocket: TLSocket);
 Var
   pu: PUserData;
   send: PSendData;
@@ -344,55 +395,57 @@ Var
   EnterID: Integer;
 {$ENDIF}
 Begin
+  pu := aSocket.UserData;
+  If Not assigned(pu) Then exit; // Der Socket wurde bereits abgemeldet
 {$IFDEF UseLogger}
-  EnterID := LogEnter('TChunkManager.OnCanSend' + asocket.PeerAddress);
+  EnterID := LogEnter('TChunkManager.SendQueue' + asocket.PeerAddress);
 {$ENDIF}
   data[0] := 0; // Totaler Quatsch, aber beruhigt den Compiler, sonst gibts bei all den Move Befehlen ne Warnung
-  pu := aSocket.UserData;
-  If Not (pu^.Queue.isempty) Then Begin
-    send := pu^.Queue.Top;
-    (*
-     * Wenn der Header noch nicht, oder nicht Vollständig übertragen wurde, dann wird dies nun vervollständigt.
-     *)
-    If send^.HeaderPos <> HeaderLen Then Begin
-      j := HeaderLen - send^.HeaderPos;
-      move(send^.HeaderBytes[send^.HeaderPos], data[0], j);
-      sent := fConnection.Send(data, j, aSocket);
-      send^.HeaderPos := send^.HeaderPos + Sent;
-      // Der Äußerst Seltene Fall, dass wir den Header nicht am Stück senden konnten ist aufgetreten
-      If send^.HeaderPos < HeaderLen Then Begin
-{$IFDEF UseLogger}
-        logleave(EnterID);
-{$ENDIF}
-        exit;
+  (*
+   * Send ruft im Fehlerfall OnError auf, trennt die Anwendung dort die Verbindung, dann
+   * ist die Warteschlange nach dem Send schon freigegeben (=> Detached).
+   *)
+  inc(pu^.UseCount);
+  Try
+    While (Not pu^.Detached) And (Not pu^.Queue.isempty) Do Begin
+      send := pu^.Queue.Top;
+      (*
+       * Wenn der Header noch nicht, oder nicht Vollständig übertragen wurde, dann wird dies nun vervollständigt.
+       *)
+      If send^.HeaderPos <> HeaderLen Then Begin
+        j := HeaderLen - send^.HeaderPos;
+        move(send^.HeaderBytes[send^.HeaderPos], data[0], j);
+        sent := fConnection.Send(data, j, aSocket);
+        If pu^.Detached Then break;
+        send^.HeaderPos := send^.HeaderPos + Sent;
+        // Der Äußerst Seltene Fall, dass wir den Header nicht am Stück senden konnten ist aufgetreten
+        If send^.HeaderPos < HeaderLen Then break;
       End;
-    End;
-    (*
-     * Reguläres Versenden von Nutzdaten
-     *)
-    Repeat
-      send^.Data.Position := send^.Position;
+      (*
+       * Reguläres Versenden von Nutzdaten
+       *)
       j := min(send^.Data.Size - send^.Position, ChunkSize);
-      If j = 0 Then Begin // Wenn es einen Chunk mit 0- Daten gibt, dann darf nicht gesendet werden.
-        sent := 0; // Entsprechend muss sich gemerkt werden, dass wir nichts gesendet haben.
-      End
-      Else Begin
+      If j > 0 Then Begin // Wenn es einen Chunk mit 0- Daten gibt, dann darf nicht gesendet werden.
+        send^.Data.Position := send^.Position;
         send^.Data.Read(data[0], j);
         sent := fConnection.Send(data, j, aSocket);
+        If pu^.Detached Then break;
+        If sent = 0 Then break; // Der Sendepuffer ist voll, OnCanSend wird erneut aufgerufen
+        send^.Position := send^.Position + sent; // Wegen dieser Zeile müssen in den Fifo's Pointer stehen
       End;
-      send^.Position := send^.Position + sent; // Wegen dieser Zeile müssen in den Fifo's Pointer stehen
       If send^.Position >= send^.Data.Size Then Begin
         pu^.Queue.Pop; // Weglöschen des 1. Elementes, da es nun Abgearbeitet ist
         send^.Data.free;
         dispose(send);
-        StartSendChunk(aSocket); // Senden des evtl. nächsten Chunks
-        sent := 0; // Abbruch, des Aktuellen Sendens
       End;
-    Until (sent = 0);
-  End;
+    End;
+  Finally
+    dec(pu^.UseCount);
+    If pu^.Detached And (pu^.UseCount = 0) Then dispose(pu);
 {$IFDEF UseLogger}
-  logleave(EnterID);
+    logleave(EnterID);
 {$ENDIF}
+  End;
 End;
 
 Procedure TChunkManager.OnReceive(aSocket: TLSocket);
@@ -423,106 +476,130 @@ Begin
     Repeat
       recv := aSocket.get(data, ChunkSize);
     Until recv = 0;
+{$IFDEF UseLogger}
+    logleave(EnterID);
+{$ENDIF}
     exit;
   End;
-  Repeat
-    NeedFurtherReadings := false;
-    If Not pu^.RecvBuf.Initialized Then Begin // Empfangen des Headers
-      recv := aSocket.Get(data, HeaderLen - pu^.RecvBuf.HeaderBytePos);
-      If recv = 0 Then exit;
-      NeedFurtherReadings := true;
-      move(data[0], pu^.RecvBuf.HeaderBytes[pu^.RecvBuf.HeaderBytePos], recv);
-      pu^.RecvBuf.HeaderBytePos := pu^.RecvBuf.HeaderBytePos + recv;
-      If pu^.RecvBuf.HeaderBytePos = HeaderLen Then Begin // Der Header ist Vollständig empfangen, dann Auswerten
+  (*
+   * Get und fOnReceivedChunk können dazu führen, dass die Anwendung die Verbindung
+   * trennt, dann ist der Empfangspuffer schon freigegeben (=> Detached).
+   *)
+  inc(pu^.UseCount);
+  Try
+    Repeat
+      NeedFurtherReadings := false;
+      If Not pu^.RecvBuf.Initialized Then Begin // Empfangen des Headers
+        recv := aSocket.Get(data, HeaderLen - pu^.RecvBuf.HeaderBytePos);
+        If (recv = 0) Or pu^.Detached Then exit;
+        NeedFurtherReadings := true;
+        move(data[0], pu^.RecvBuf.HeaderBytes[pu^.RecvBuf.HeaderBytePos], recv);
+        pu^.RecvBuf.HeaderBytePos := pu^.RecvBuf.HeaderBytePos + recv;
+        If pu^.RecvBuf.HeaderBytePos = HeaderLen Then Begin // Der Header ist Vollständig empfangen, dann Auswerten
 {$IFDEF UseMagicHeader}
-        d := 4;
-        If (pu^.RecvBuf.HeaderBytes[0] <> magicHeader[0]) Or
-          (pu^.RecvBuf.HeaderBytes[1] <> magicHeader[1]) Or
-          (pu^.RecvBuf.HeaderBytes[2] <> magicHeader[2]) Or
-          (pu^.RecvBuf.HeaderBytes[3] <> magicHeader[3]) Then Begin
-          magicTemp := ''; // prevent compiler warning
-          SetLength(magicTemp, 4);
-          magicTemp[1] := chr(pu^.RecvBuf.HeaderBytes[0]);
-          magicTemp[2] := chr(pu^.RecvBuf.HeaderBytes[1]);
-          magicTemp[3] := chr(pu^.RecvBuf.HeaderBytes[2]);
-          magicTemp[4] := chr(pu^.RecvBuf.HeaderBytes[3]);
+          d := 4;
+          If (pu^.RecvBuf.HeaderBytes[0] <> magicHeader[0]) Or
+            (pu^.RecvBuf.HeaderBytes[1] <> magicHeader[1]) Or
+            (pu^.RecvBuf.HeaderBytes[2] <> magicHeader[2]) Or
+            (pu^.RecvBuf.HeaderBytes[3] <> magicHeader[3]) Then Begin
+            magicTemp := ''; // prevent compiler warning
+            SetLength(magicTemp, 4);
+            magicTemp[1] := chr(pu^.RecvBuf.HeaderBytes[0]);
+            magicTemp[2] := chr(pu^.RecvBuf.HeaderBytes[1]);
+            magicTemp[3] := chr(pu^.RecvBuf.HeaderBytes[2]);
+            magicTemp[4] := chr(pu^.RecvBuf.HeaderBytes[3]);
 {$IFDEF UseLogger}
-          log('Magic Header id invalid: ' + magicTemp, llerror);
+            log('Magic Header id invalid: ' + magicTemp, llerror);
 {$ENDIF}
-          ShutdownSocketWithError('Magic Header id invalid: ' + magicTemp, aSocket);
-          exit;
-        End;
-{$ELSE}
-        d := 0;
-{$ENDIF}
-        k := 0;
-        For j := 0 To 3 Do Begin
-          k := k Or (pu^.RecvBuf.HeaderBytes[j + d] Shl (8 * j));
-        End;
-        pu^.RecvBuf.UserDefinedId := k;
-        k := 0;
-        For j := 0 To 7 Do Begin
-          k := k Or (pu^.RecvBuf.HeaderBytes[j + 4 + d] Shl (8 * j));
-        End;
-        pu^.RecvBuf.Size := k;
-        pu^.RecvBuf.Initialized := true;
-        (*
-         *  Direkt weiter lesen (Muss gemacht werden, wenn Chunk.data.Size = 0 ist)
-         *)
-        // OnReceive(aSocket); -- Wird via NeedFurtherReadings erledigt !
-      End;
-    End
-    Else Begin // Empfangen der Nutzdaten
-      Repeat
-        k := pu^.RecvBuf.Size - pu^.RecvBuf.Data.Size;
-        If k <> 0 Then Begin // Wenn die Nutzdaten 0-Byte Groß sind, darf nicht weiter gelesen werden..
-          recv := aSocket.Get(data, min(ChunkSize, k));
-          pu^.RecvBuf.Data.Write(data[0], recv);
-          If recv > 0 Then NeedFurtherReadings := true;
-        End
-        Else Begin
-          (*
-           * Wir haben hier nichts gelesen, aber eigentlich sollte immer was gelesen werden !
-           * => Wir drehen noch ne Runde, da k = 0 war läuft das automatisch in den "Not pu^.RecvBuf.Initialized" Teil oben und dieser
-           *    kommt problemlos damit klar dass nichts weiteres mehr "verfügbar" sein kann. Damit ist an dieser stelle auch keine
-           *    Endlosschleife !
-           *)
-          NeedFurtherReadings := true;
-        End;
-        // Alle Daten für diesen Chunk sind Empfangen
-        // Wir übergeben diesen an die Anwendung
-        If pu^.RecvBuf.Data.Size >= pu^.RecvBuf.Size Then Begin
-          If pu^.RecvBuf.Data.Size > pu^.RecvBuf.Size Then Begin
-{$IFDEF UseLogger}
-            log('To much data to be read from chunk', llerror);
-{$ENDIF}
-            ShutdownSocketWithError('To much data to be read from chunk', aSocket);
+            ShutdownSocketWithError('Magic Header id invalid: ' + magicTemp, aSocket);
             exit;
           End;
-          If assigned(fOnReceivedChunk) Then Begin
-            pu^.RecvBuf.Data.Position := 0;
-            Chunk.Data := pu^.RecvBuf.Data;
-            Chunk.UID := pu^.UID;
-            Chunk.UserDefinedID := pu^.RecvBuf.UserDefinedId;
-            fOnReceivedChunk(self, Chunk);
+{$ELSE}
+          d := 0;
+{$ENDIF}
+          k := 0;
+          For j := 0 To 3 Do Begin
+            k := k Or (pu^.RecvBuf.HeaderBytes[j + d] Shl (8 * j));
           End;
-          // Wenn fOnReceivedChunk Chunkmanager.Disconnect aufruft, dann ist der Pointer nicht mehr gültig, weil schon freigegeben !
-          If assigned(asocket.UserData) Then Begin
-            pu^.RecvBuf.Initialized := false;
-            pu^.RecvBuf.HeaderBytePos := 0;
-            pu^.RecvBuf.Data.Clear;
+          pu^.RecvBuf.UserDefinedId := k;
+          k := 0;
+          For j := 0 To 7 Do Begin
+            k := k Or (Int64(pu^.RecvBuf.HeaderBytes[j + 4 + d]) Shl (8 * j));
+          End;
+          If k < 0 Then Begin
+{$IFDEF UseLogger}
+            log('Invalid chunk size', llerror);
+{$ENDIF}
+            ShutdownSocketWithError('Invalid chunk size', aSocket);
+            exit;
+          End;
+          pu^.RecvBuf.Size := k;
+          pu^.RecvBuf.Initialized := true;
+          (*
+           *  Direkt weiter lesen (Muss gemacht werden, wenn Chunk.data.Size = 0 ist)
+           *)
+          // OnReceive(aSocket); -- Wird via NeedFurtherReadings erledigt !
+        End;
+      End
+      Else Begin // Empfangen der Nutzdaten
+        Repeat
+          k := pu^.RecvBuf.Size - pu^.RecvBuf.Data.Size;
+          If k <> 0 Then Begin // Wenn die Nutzdaten 0-Byte Groß sind, darf nicht weiter gelesen werden..
+            recv := aSocket.Get(data, min(ChunkSize, k));
+            If pu^.Detached Then exit;
+            pu^.RecvBuf.Data.Write(data[0], recv);
+            If recv > 0 Then NeedFurtherReadings := true;
           End
           Else Begin
-            NeedFurtherReadings := false; // Da der Socket frei gegeben wurde braucht auch nicht mehr weiter gelesen zu werden !
+            (*
+             * Wir haben hier nichts gelesen, aber eigentlich sollte immer was gelesen werden !
+             * => Wir drehen noch ne Runde, da k = 0 war läuft das automatisch in den "Not pu^.RecvBuf.Initialized" Teil oben und dieser
+             *    kommt problemlos damit klar dass nichts weiteres mehr "verfügbar" sein kann. Damit ist an dieser stelle auch keine
+             *    Endlosschleife !
+             *)
+            NeedFurtherReadings := true;
           End;
-          recv := 0;
-        End;
-      Until (recv = 0);
-    End;
-  Until Not NeedFurtherReadings;
+          // Alle Daten für diesen Chunk sind Empfangen
+          // Wir übergeben diesen an die Anwendung
+          If pu^.RecvBuf.Data.Size >= pu^.RecvBuf.Size Then Begin
+            If pu^.RecvBuf.Data.Size > pu^.RecvBuf.Size Then Begin
 {$IFDEF UseLogger}
-  logleave(EnterID);
+              log('To much data to be read from chunk', llerror);
 {$ENDIF}
+              ShutdownSocketWithError('To much data to be read from chunk', aSocket);
+              exit;
+            End;
+            Try
+              If assigned(fOnReceivedChunk) Then Begin
+                pu^.RecvBuf.Data.Position := 0;
+                Chunk.Data := pu^.RecvBuf.Data;
+                Chunk.UID := pu^.UID;
+                Chunk.UserDefinedID := pu^.RecvBuf.UserDefinedId;
+                fOnReceivedChunk(self, Chunk);
+              End;
+            Finally
+              // Wenn fOnReceivedChunk Chunkmanager.Disconnect aufruft, dann ist der Empfangspuffer schon freigegeben !
+              If pu^.Detached Then Begin
+                NeedFurtherReadings := false; // Da der Socket frei gegeben wurde braucht auch nicht mehr weiter gelesen zu werden !
+              End
+              Else Begin
+                pu^.RecvBuf.Initialized := false;
+                pu^.RecvBuf.HeaderBytePos := 0;
+                pu^.RecvBuf.Data.Clear;
+              End;
+            End;
+            recv := 0;
+          End;
+        Until (recv = 0);
+      End;
+    Until Not NeedFurtherReadings;
+  Finally
+    dec(pu^.UseCount);
+    If pu^.Detached And (pu^.UseCount = 0) Then dispose(pu);
+{$IFDEF UseLogger}
+    logleave(EnterID);
+{$ENDIF}
+  End;
 End;
 
 Procedure TChunkManager.RegisterSocket(aSocket: TLSocket);
@@ -541,6 +618,8 @@ Begin
   pu^.RecvBuf.Initialized := false;
   pu^.RecvBuf.HeaderBytePos := 0;
   pu^.RecvBuf.Data := TMemoryStream.Create;
+  pu^.UseCount := 0;
+  pu^.Detached := false;
   Funique_counter := Funique_counter + 1;
   aSocket.UserData := pu;
 {$IFDEF UseLogger}
@@ -571,7 +650,8 @@ Begin
     pu^.Queue := Nil;
     pu^.RecvBuf.Data.Free;
     pu^.RecvBuf.Data := Nil;
-    dispose(pu);
+    pu^.Detached := true;
+    If pu^.UseCount = 0 Then dispose(pu); // Sonst geben SendQueue / OnReceive pu frei
   End;
   asocket.UserData := Nil;
 {$IFDEF UseLogger}
@@ -603,68 +683,13 @@ Begin
   send^.Position := 0;
   send^.Data := data;
   send^.UserDefinedID := UserDefinedID;
+  InitSendHeader(send);
   If pu^.Queue.isempty Then Begin // Wenn die Queue Leer ist, wird gerade nichts gesendet, und das senden muss gestartet werden
     pu^.Queue.Push(send);
-    StartSendChunk(aSocket);
+    SendQueue(aSocket);
   End
   Else Begin // Wir Senden bereits, dann einfach nur in die Warteschlange eintragen.
     pu^.Queue.Push(send);
-  End;
-{$IFDEF UseLogger}
-  logleave(EnterID);
-{$ENDIF}
-End;
-
-Procedure TChunkManager.StartSendChunk(aSocket: TLSocket);
-Var
-  pu: PUserData;
-  i, j, d: integer;
-  k: int64;
-  send: PSendData;
-{$IFDEF UseLogger}
-  EnterID: integer;
-{$ENDIF}
-Begin
-{$IFDEF UseLogger}
-  EnterID := LogEnter('TChunkManager.StartSendChunk' + asocket.PeerAddress);
-{$ENDIF}
-  pu := aSocket.UserData;
-  If Not (aSocket.ConnectionStatus = scConnected) Then Begin // Der Socket ist schon gar nicht mehr verbunden, dann braucht auch nicht mehr gesendet werden..
-    While Not pu^.Queue.isempty Do Begin // Löschen der Send Queue
-      send := pu^.Queue.Pop;
-      send^.Data.free;
-      dispose(send);
-    End;
-{$IFDEF UseLogger}
-    logleave(EnterID);
-{$ENDIF}
-    exit;
-  End;
-  If Not pu^.Queue.isempty Then Begin
-    // Berechnen des Headers
-    send := pu^.Queue.Top;
-{$IFDEF UseMagicHeader}
-    send^.HeaderBytes[0] := magicHeader[0];
-    send^.HeaderBytes[1] := magicHeader[1];
-    send^.HeaderBytes[2] := magicHeader[2];
-    send^.HeaderBytes[3] := magicHeader[3];
-    d := 4;
-{$ELSE}
-    d := 0;
-{$ENDIF}
-    i := send^.UserDefinedID;
-    For j := 0 To 3 Do Begin
-      send^.HeaderBytes[j + d] := i And $FF;
-      i := i Shr 8;
-    End;
-    k := send^.Data.Size;
-    For j := 0 To 7 Do Begin
-      send^.HeaderBytes[j + 4 + d] := k And $FF;
-      k := k Shr 8;
-    End;
-    send^.HeaderPos := 0; // Initialisieren, dass der Header noch nicht gesendet wurde
-    // Und Ab damit
-    OnCanSend(asocket);
   End;
 {$IFDEF UseLogger}
   logleave(EnterID);
@@ -829,8 +854,8 @@ Begin
   If assigned(fconnection) Then Begin
     // Freigeben aller User Daten
     If fIsServer Then Begin
-      fconnection.IterReset;
-      While fconnection.IterNext Do Begin
+      fconnection.IterReset; // Iterator = Nil, wenn nichts verbunden ist
+      While assigned(fconnection.Iterator) And fconnection.IterNext Do Begin
         If assigned(fconnection.Iterator) Then Begin
           OnDisconnect(fconnection.Iterator);
         End;
@@ -871,13 +896,16 @@ Begin
   result := false;
   If Not Connected Then Begin // Wir sind gar nicht verbunden, also kann auch nicht gesendet werden
     data.free;
+{$IFDEF UseLogger}
+    logleave(EnterID);
+{$ENDIF}
     exit;
   End;
   If fIsServer Then Begin
     // Die Verbindung ist im Server Modus
     If (UID <= 0) Then Begin // Senden An Alle
       fconnection.IterReset;
-      While fconnection.IterNext Do Begin // Skipt Root Socket
+      While assigned(fconnection.Iterator) And fconnection.IterNext Do Begin // Skipt Root Socket
         pu := fconnection.Iterator.UserData;
         If assigned(pu) And (-uid <> pu^.UID) Then Begin
           // Jeder Socket bekommt eine Kopie der Daten, so können sie alle
@@ -932,7 +960,7 @@ Begin
   result := 0;
   If fIsServer Then Begin
     fconnection.IterReset;
-    While fconnection.IterNext Do Begin // Skipt Root Socket
+    While assigned(fconnection.Iterator) And fconnection.IterNext Do Begin // Skipt Root Socket
       If fconnection.Iterator = aSocket Then Begin
         pu := aSocket.UserData;
         If assigned(pu) Then Begin
@@ -951,6 +979,7 @@ Begin
   result := Nil;
   If fIsServer Then Begin
     fconnection.IterReset;
+    If Not assigned(fconnection.Iterator) Then exit;
     Repeat
       pu := fconnection.Iterator.UserData;
       If assigned(pu) Then Begin
@@ -973,9 +1002,11 @@ Begin
   EnterID := LogEnter('TChunkManager.SetNoDelay');
 {$ENDIF}
   fconnection.IterReset;
-  fconnection.Iterator.SetState(ssNoDelay, Value);
-  While fconnection.IterNext Do Begin // Skipt Root Socket
+  If assigned(fconnection.Iterator) Then Begin
     fconnection.Iterator.SetState(ssNoDelay, Value);
+    While fconnection.IterNext Do Begin // Skipt Root Socket
+      fconnection.Iterator.SetState(ssNoDelay, Value);
+    End;
   End;
 {$IFDEF UseLogger}
   logleave(EnterID);
