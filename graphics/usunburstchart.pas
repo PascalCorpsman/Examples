@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uSunburstChart                                                  28.07.2023 *)
 (*                                                                            *)
-(* Version     : 0.05                                                         *)
+(* Version     : 0.06                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -32,6 +32,12 @@
 (*                      Fix Crash when selecting multiple elements            *)
 (*               0.05 - change datatype of TSunBurstChartElement.value to     *)
 (*                        uint64                                              *)
+(*               0.06 - FIX: stack overflow with lots of siblings             *)
+(*                      FIX: AddChildElement got slower with each sibling     *)
+(*                      FIX: outer radius of the rings if LevelMargin > 0     *)
+(*                      FIX: DelElement always returned false                 *)
+(*                      FIX: GetSegmentAtPos did not find full circles for    *)
+(*                           some AngleOffset, div by 0 if PieRadius = 0      *)
 (*                                                                            *)
 (******************************************************************************)
 Unit usunburstchart;
@@ -80,6 +86,7 @@ Type
     PrevSibling: PSunBurstChartElement; // Pointer to previos Sibling (nil if first child)
     NextSibling: PSunBurstChartElement; // Pointer to next Sibling
     Parent: PSunBurstChartElement; // Pointer Back to Parent only needed when deleting Elements
+    LastChild: PSunBurstChartElement; // Pointer to last Child, so that adding a new one does not need to search it
     AbsStartAngle: Single;
     AbsEndAngle: Single;
     Level: Integer; // 0 = most inner circle
@@ -98,6 +105,7 @@ Type
   TSunburstChart = Class(TGraphicControl)
   private
     fRoot: PSunBurstChartElement; // Pointer to Root Element
+    fLastRoot: PSunBurstChartElement; // Pointer to last Sibling of Root Element
     fSelectedStack: Array Of PSunBurstChartElement; // only used during Paint
     fSelectedStackCnt: integer; // only used during Paint
     FAngleOffset: Single;
@@ -128,6 +136,7 @@ Type
     Function CalcMaxlevelCount(): Integer;
 
     Procedure RenderElement(Const aElement: PSunBurstChartElement; RenderAll: Boolean);
+    Procedure RenderElements(Const aElement: PSunBurstChartElement); // aElement, all of its next siblings and all their childs
     Procedure SetPieRadius(AValue: Single);
     Procedure SetLevelMargin(AValue: integer);
     Procedure CalcAllMetaData(); // Calc Level, Angle informations for each Element accessable by Root
@@ -231,6 +240,7 @@ Begin
   result.PrevSibling := Nil;
   result.NextSibling := Nil;
   result.Parent := Nil;
+  result.LastChild := Nil;
   result.AbsStartAngle := 0;
   result.AbsEndAngle := 0;
   result.Level := 0;
@@ -258,6 +268,7 @@ Begin
   fAngleOffset := 0;
   fLevelMargin := 0;
   fRoot := Nil;
+  fLastRoot := Nil;
   fSelectedStack := Nil;
   fSelectedStackCnt := 0;
   fIterator := Nil;
@@ -269,6 +280,7 @@ Begin
   fChanged := false;
   FreeChild(froot);
   fRoot := Nil;
+  fLastRoot := Nil;
   InitialArc := 2 * pi;
   AngleOffset := 0;
   LevelMargin := 0;
@@ -462,90 +474,34 @@ End;
 
 Function TSunburstChart.AddChildElement(Const aParent: PSunBurstChartElement; Child: TSunBurstChartElement
   ): PSunBurstChartElement;
-Var
-  p: PSunBurstChartElement;
 Begin
-  result := Nil;
+  new(result);
+  result^ := Child;
+  If Not assigned(result^.Child) Then result^.LastChild := Nil; // Child kann eine Kopie eines anderen Elementes sein
+  result^.Parent := aParent;
+  result^.NextSibling := Nil;
   If aParent = Nil Then Begin
-    If assigned(fRoot) Then Begin
-      If assigned(fRoot^.NextSibling) Then Begin
-        p := fRoot^.NextSibling;
-        While assigned(p^.NextSibling) Do Begin
-          p := p^.NextSibling;
-        End;
-        new(p^.NextSibling);
-        p^.NextSibling^ := Child;
-        p^.NextSibling^.Parent := Nil;
-        p^.NextSibling^.PrevSibling := p;
-        result := p^.NextSibling;
-      End
-      Else Begin
-        new(fRoot^.NextSibling);
-        fRoot^.NextSibling^ := Child;
-        fRoot^.NextSibling^.Parent := Nil;
-        fRoot^.NextSibling^.PrevSibling := fRoot;
-        result := fRoot^.NextSibling;
-      End;
-    End
-    Else Begin
-      new(fRoot);
-      froot^ := Child;
-      froot^.Parent := Nil;
-      froot^.PrevSibling := Nil;
-      result := fRoot;
-    End;
+    result^.PrevSibling := fLastRoot;
+    If Not assigned(fRoot) Then fRoot := result;
+    fLastRoot := result;
   End
   Else Begin
-    If assigned(aParent^.Child) Then Begin
-      p := aParent^.Child;
-      While assigned(p^.NextSibling) Do Begin
-        p := p^.NextSibling;
-      End;
-      new(p^.NextSibling);
-      p^.NextSibling^ := Child;
-      p^.NextSibling^.Parent := p^.Parent;
-      p^.NextSibling^.PrevSibling := p;
-      result := p^.NextSibling;
-    End
-    Else Begin
-      new(aParent^.Child);
-      aParent^.Child^ := Child;
-      aParent^.Child^.Parent := aParent;
-      aParent^.Child^.PrevSibling := Nil;
-      result := aParent^.Child;
-    End;
+    result^.PrevSibling := aParent^.LastChild;
+    If Not assigned(aParent^.Child) Then aParent^.Child := result;
+    aParent^.LastChild := result;
   End;
+  If assigned(result^.PrevSibling) Then result^.PrevSibling^.NextSibling := result;
   fChanged := true;
   Invalidate;
 End;
 
 Function TSunburstChart.AddSiblingElement(Const aElement: PSunBurstChartElement;
   Sibling: TSunBurstChartElement): PSunBurstChartElement;
-Var
-  p: PSunBurstChartElement;
 Begin
   result := Nil;
   If Not assigned(aElement) Then exit;
-  If assigned(aElement^.NextSibling) Then Begin
-    p := aElement^.NextSibling;
-    While assigned(p^.NextSibling) Do Begin
-      p := p^.NextSibling;
-    End;
-    new(p^.NextSibling);
-    p^.NextSibling^ := Sibling;
-    p^.NextSibling^.PrevSibling := p;
-    p^.NextSibling^.Parent := p^.Parent;
-    result := p^.NextSibling;
-  End
-  Else Begin
-    new(aElement^.NextSibling);
-    aElement^.NextSibling^ := Sibling;
-    aElement^.NextSibling^.PrevSibling := aElement;
-    aElement^.NextSibling^.Parent := aElement^.Parent;
-    result := aElement^.NextSibling;
-  End;
-  fChanged := true;
-  Invalidate;
+  // Ein neuer Sibling wird immer hinten angehängt
+  result := AddChildElement(aElement^.Parent, Sibling);
 End;
 
 Function TSunburstChart.DelElement(Const aElement: PSunBurstChartElement): boolean;
@@ -554,6 +510,10 @@ Var
 Begin
   result := false;
   If Not assigned(aElement) Then exit;
+  If aElement = fLastRoot Then fLastRoot := aElement^.PrevSibling;
+  If assigned(aElement^.Parent) And (aElement^.Parent^.LastChild = aElement) Then Begin
+    aElement^.Parent^.LastChild := aElement^.PrevSibling;
+  End;
   If assigned(aElement^.PrevSibling) Then Begin
     // Das Element ist irgendwo mitten in der Siblingkette
     p := aElement;
@@ -616,15 +576,20 @@ Begin
   End;
   fChanged := true;
   Invalidate;
+  result := true;
 End;
 
 Procedure TSunburstChart.DeselectAll;
   Procedure DeSel(Const aElement: PSunBurstChartElement);
+  Var
+    p: PSunBurstChartElement;
   Begin
-    If Not assigned(aElement) Then exit;
-    aElement^.Selected := false;
-    DeSel(aElement^.Child);
-    DeSel(aElement^.NextSibling);
+    p := aElement;
+    While assigned(p) Do Begin
+      p^.Selected := false;
+      DeSel(p^.Child);
+      p := p^.NextSibling;
+    End;
   End;
 
 Begin
@@ -641,6 +606,11 @@ Const
 
   Function AngleInRange(Const Angle: Single; StartAngle, EndAngle: Single): boolean;
   Begin
+    // A full circle hits always
+    If abs(EndAngle - StartAngle) >= TwoPi - Epsilon Then Begin
+      result := true;
+      exit;
+    End;
     // Clamp all Angles into the range of 0 .. 2 * pi
     While StartAngle < 0 Do
       StartAngle := StartAngle + TwoPi;
@@ -664,23 +634,24 @@ Var
   angle: Single;
 
   Function Search(Const asElement: PSunBurstChartElement): Boolean;
+  Var
+    p: PSunBurstChartElement;
   Begin
     result := false;
-    If Not assigned(asElement) Then exit;
-
-    result := (asElement^.Level = Level) And AngleInRange(angle, asElement^.AbsStartAngle, asElement^.AbsEndAngle);
-    If result Then Begin
-      aElement := asElement;
-    End
-    Else Begin
-      If asElement^.Level < Level Then Begin
-        result := search(asElement^.Child);
+    p := asElement;
+    While assigned(p) Do Begin // All siblings are on the same level
+      If p^.Level < Level Then Begin
+        result := search(p^.Child);
         If result Then exit;
+      End
+      Else Begin
+        result := AngleInRange(angle, p^.AbsStartAngle, p^.AbsEndAngle);
+        If result Then Begin
+          aElement := p;
+          exit;
+        End;
       End;
-      If asElement^.Level <= Level Then Begin
-        result := search(asElement^.NextSibling);
-        If result Then exit;
-      End;
+      p := p^.NextSibling;
     End;
   End;
 
@@ -695,7 +666,7 @@ Begin
   // 1. Bestimmen der Polarkoordinaten von X,Y
   tx := x - PieCenter.x;
   ty := PieCenter.y - y; // Man Bedenke die Y-Achse ist invertiert damit der Mathematische Drehsinn stimmt ;)
-  // TODO: Abfangen Div by 0, wenn fRoot[0].LevelRadius + LevelMargin = 0 !
+  If fRoot[0].LevelRadius + fLevelMargin <= 0 Then exit; // Das Chart ist zu klein um etwas darzustellen
   Level := trunc(sqrt(sqr(tx) + sqr(ty)) / (fRoot[0].LevelRadius + fLevelMargin)); // Berechnen des Aktuellen Ringes
   angle := ArcTan2(ty, tx); // -pi .. pi
   If angle < 0 Then angle := angle + 2 * pi; // 0 .. 2 * pi (so wie alle internen Koordiaten abgespeichert sind !
@@ -710,11 +681,21 @@ End;
 
 Function TSunburstChart.IterFirst: PSunBurstChartElement;
   Procedure Push(Const aElement: PSunBurstChartElement);
+  Var
+    p, l: PSunBurstChartElement;
   Begin
-    If Not Assigned(aElement) Then exit;
-    fIteratorFifo.Push(aElement);
-    push(aElement^.NextSibling);
-    push(aElement^.Child);
+    // First all siblings, then the childs beginning with the childs of the last sibling
+    l := Nil;
+    p := aElement;
+    While assigned(p) Do Begin
+      fIteratorFifo.Push(p);
+      l := p;
+      p := p^.NextSibling;
+    End;
+    While assigned(l) Do Begin
+      push(l^.Child);
+      l := l^.PrevSibling;
+    End;
   End;
 
 Begin
@@ -755,7 +736,7 @@ Begin
   CalcAllMetaData;
 
   fSelectedStackCnt := 0;
-  RenderElement(froot, True);
+  RenderElements(froot);
 
   // Re Render all Selected Parts so that their border can overpaint the non selected areas
   For i := 0 To fSelectedStackCnt - 1 Do Begin
@@ -763,6 +744,17 @@ Begin
   End;
   If assigned(fOnAfterPaint) Then Begin
     FonAfterPaint(Self);
+  End;
+End;
+
+Procedure TSunburstChart.RenderElements(Const aElement: PSunBurstChartElement);
+Var
+  p: PSunBurstChartElement;
+Begin
+  p := aElement;
+  While assigned(p) Do Begin
+    RenderElement(p, true);
+    p := p^.NextSibling;
   End;
 End;
 
@@ -839,7 +831,7 @@ Begin
     canvas.Font.Color := aElement^.Color.FontColor;
   End;
   InnerRadius := aElement^.Level * (aElement^.LevelRadius + fLevelMargin);
-  OuterRadius := (aElement^.Level + 1) * (aElement^.LevelRadius);
+  OuterRadius := InnerRadius + aElement^.LevelRadius;
   If InnerRadius = 0 Then Begin
     If abs(aElement^.AbsEndAngle - aElement^.AbsStartAngle - 2 * pi) <= Epsilon Then Begin
       // Ein Vollkreis
@@ -889,8 +881,7 @@ Begin
   End;
   // 2. Rekursiver Abstieg
   If RenderAll Then Begin
-    RenderElement(aElement^.Child, true);
-    RenderElement(aElement^.NextSibling, true);
+    RenderElements(aElement^.Child);
   End;
 End;
 
@@ -992,19 +983,31 @@ Begin
 End;
 
 Procedure TSunburstChart.FreeChild(Var Child: PSunBurstChartElement);
+Var
+  p, l: PSunBurstChartElement;
 Begin
   If Not assigned(Child) Then exit;
-  FreeChild(child^.Child);
-  FreeChild(child^.NextSibling);
-  If assigned(Child^.UserData) Then Begin
-    If assigned(OnDeleteElementsUserData) Then Begin
-      OnDeleteElementsUserData(self, Child^.UserData);
-    End
-    Else Begin
-      Raise exception.create('Error, freeing PSunBurstChartElement with userdata, but no OnDeleteElementsUserData set.');
-    End;
+  // First all childs, then the siblings beginning with the last one
+  l := Nil;
+  p := Child;
+  While assigned(p) Do Begin
+    FreeChild(p^.Child);
+    l := p;
+    p := p^.NextSibling;
   End;
-  Dispose(Child);
+  While assigned(l) Do Begin
+    p := l;
+    l := l^.PrevSibling;
+    If assigned(p^.UserData) Then Begin
+      If assigned(OnDeleteElementsUserData) Then Begin
+        OnDeleteElementsUserData(self, p^.UserData);
+      End
+      Else Begin
+        Raise exception.create('Error, freeing PSunBurstChartElement with userdata, but no OnDeleteElementsUserData set.');
+      End;
+    End;
+    Dispose(p);
+  End;
   fChanged := true;
   Invalidate;
 End;
