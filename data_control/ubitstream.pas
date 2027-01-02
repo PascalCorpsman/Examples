@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ubitstream.pas                                                 27.03.2009  *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -30,6 +30,9 @@
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - rework the whole interface to be more encapsulated    *)
+(*               0.03 - Fix: Clear did not reset the bits that where not      *)
+(*                           written to the stream (also used by CopyFrom)    *)
+(*                      Fix: range check error in WriteBool                   *)
 (*                                                                            *)
 (******************************************************************************)
 Unit ubitstream;
@@ -129,6 +132,8 @@ End;
 Procedure TBitStream.Clear;
 Begin
   Fmode := mWrite;
+  FIndex := 0;
+  FBuffer := 0;
   fStream.free;
   fstream := TMemoryStream.Create;
 End;
@@ -190,10 +195,11 @@ End;
 
 Procedure TBitStream.FWriteBool(Value: Boolean);
 Begin
+  // Das oberste Bit ist beim 8. Shift bereits geschrieben
   If value Then
-    Fbuffer := (fbuffer Shl 1) Or 1
+    Fbuffer := Byte(fbuffer Shl 1) Or 1
   Else
-    Fbuffer := fbuffer Shl 1;
+    Fbuffer := Byte(fbuffer Shl 1);
   inc(Findex);
   If Findex = 8 Then Begin
     Findex := 0;

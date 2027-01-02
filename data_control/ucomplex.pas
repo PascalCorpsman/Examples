@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ucomplex.pas                                                    21.06.2011 *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -25,6 +25,7 @@
 (*                                                                            *)
 (* Version     : 0.01 = initialversion                                        *)
 (*               0.02 = Einfügen := für TPoint                                *)
+(*               0.03 = FIX: SqrtC and GetR_Phi of values near 0              *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -203,10 +204,7 @@ End;
 Procedure GetR_Phi(C: TComplex; Out R: TBaseType; Out Phi: TBaseType);
 Begin
   r := GetR(c);
-  If r < Epsilon Then Begin
-    r := 1 / 0; // Kein Winkel bestimmbar, wir Lösen eine DivByZero Exception aus.
-  End;
-  phi := arctan2(c.im, c.re);
+  phi := arctan2(c.im, c.re); // Für c = 0 ist kein Winkel bestimmbar, wie bei GetPhi ist phi dann 0
   If phi < 0 Then phi := phi + 2 * pi;
 End;
 

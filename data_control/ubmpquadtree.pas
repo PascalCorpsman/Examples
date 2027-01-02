@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ubmpquadtree.pas                                                15.04.2010 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -28,6 +28,8 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - Fix memleak and locked file after LoadBitmap          *)
+(*                      Raise exception on damaged files                      *)
 (*                                                                            *)
 (******************************************************************************)
 Unit ubmpquadtree;
@@ -57,6 +59,9 @@ Type
   End;
 
 Implementation
+
+Const
+  MaxDimension = 32768; // Larger values in a file are considered as damaged
 
 // Convert Color to Grayscale
 
@@ -122,6 +127,7 @@ Begin
   s := Stream.ReadBool;
   If Not s Then Begin
     w := w Div 2;
+    If w = 0 Then Raise Exception.Create('Error, invalid file format.');
     UnQuadPart(Stream, x, y, w);
     UnQuadPart(Stream, x + w, y, w);
     UnQuadPart(Stream, x, y + w, w);
@@ -192,22 +198,33 @@ Var
   ImgHandle, ImgMaskHandle: HBitmap;
 Begin
   FBitstream := TBitStream.create();
-  f := TFileStream.create(Filename, fmopenread);
-  FBitstream.CopyFrom(f, f.Size);
-  // Load Orig Dimension
-  x := FBitstream.ReadInteger;
-  y := FBitstream.ReadInteger;
-  // Calculate the Temp Dimension
-  w := 1;
-  While w < x Do
-    w := w * 2;
-  h := 1;
-  While h < y Do
-    h := h * 2;
-  n := max(w, h);
-  setlength(FSafeData, n, n);
-  // Unpack the Stream
-  UnQuadPart(FBitstream, 0, 0, n);
+  Try
+    f := TFileStream.create(Filename, fmopenread Or fmShareDenyWrite);
+    Try
+      FBitstream.CopyFrom(f, f.Size);
+    Finally
+      f.free;
+    End;
+    // Load Orig Dimension
+    x := FBitstream.ReadInteger;
+    y := FBitstream.ReadInteger;
+    If (x < 1) Or (y < 1) Or (x > MaxDimension) Or (y > MaxDimension) Then Begin
+      Raise Exception.Create('Error, invalid file format.');
+    End;
+    // Calculate the Temp Dimension
+    w := 1;
+    While w < x Do
+      w := w * 2;
+    h := 1;
+    While h < y Do
+      h := h * 2;
+    n := max(w, h);
+    setlength(FSafeData, n, n);
+    // Unpack the Stream
+    UnQuadPart(FBitstream, 0, 0, n);
+  Finally
+    FBitstream.free;
+  End;
   // copy the Unpacked Stream into the result
   result := Tbitmap.create;
   result.Width := x;

@@ -80,8 +80,8 @@ If you have any questions about the orig formater source code
 
 Known problems:
         (1)
-        Compiler {$IFDEF} + {$ELSE} directives may be nested to 3 levels and break
-        into blocks of code. After the third nested level the right indentation
+        Compiler {$IFDEF} + {$ELSE} directives may be nested to 10 levels and break
+        into blocks of code. After the 10th nested level the right indentation
         is not guaranteed.
 
         (2)

@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uStableIndexVector                                              14.03.2016 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -30,6 +30,8 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: PTToIndex accepted the pointer directly          *)
+(*                      behind the buffer                                     *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -230,7 +232,7 @@ Var
 Begin
   result := -1;
   If (aElementPointer < @fData[0]) Or
-    (aElementPointer > @fData[high(fData)] + sizeof(T)) Then exit;
+    (aElementPointer >= @fData[high(fData)] + sizeof(T)) Then exit;
   addrv := aElementPointer - @fData[0];
   If addrv Mod sizeof(t) <> 0 Then exit;
   result := addrv Div sizeof(t);

@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uOpenGL_WidgetSet.pas                                           ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.15                                                         *)
+(* Version     : 0.16                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -42,6 +42,12 @@
 (*               0.14 = .click für buttons                                    *)
 (*               0.15 = Start with shader support                             *)
 (*                      Shader paths for buttons and radiobuttons             *)
+(*               0.16 = FIX: Scrollbar, click beside the scroll button;       *)
+(*                           Visible and Enabled for its buttons              *)
+(*                      FIX: Listbox, click on the lower border of a line,    *)
+(*                           Clear, cursor keys, same text if sorted          *)
+(*                      FIX: Edit, ignore cursor and function keys            *)
+(*                      FIX: TOpenGl_Image.Transparent, Depth for captions    *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -129,6 +135,7 @@ Type
     FFont: TOpenGL_Font; // Das Kontrollelement bekommt noch zusätzlich eine OpenGLFont
     Property FontColor: TVector3 read fGetFontColor write fSetFontColor;
     Property FontSize: Single read FGetFontSize write FSetFontSize;
+    Procedure RenderText(x, y: integer; aText: String); // FFont.Textout, aber in der Tiefe des Widgets
   public
     Constructor Create(aOwner: TOpenGLControl; FontFile: String); virtual; reintroduce;
     Destructor Destroy; override;
@@ -249,6 +256,8 @@ Type
     Procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
     Procedure MouseMove(Shift: TShiftState; X, Y: Integer); override;
     Procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+    Procedure SetVisible(AValue: Boolean); override;
+    Procedure SetEnabled(AValue: Boolean); override;
     Procedure UpdateScrollButtonPosition();
   public
     SmallChange: integer;
@@ -289,6 +298,8 @@ Type
     Procedure SetTop(AValue: integer); override;
     Procedure SetWidth(Value: integer); override;
     Procedure SetHeight(Value: integer); override;
+    Procedure SetVisible(AValue: Boolean); override;
+    Procedure SetEnabled(AValue: Boolean); override;
   public
     Color: TVector3; // HintergrundFarbe
     BorderColor: TVector3; // RandFarbe
@@ -470,7 +481,7 @@ Begin
   FScrollButton.Width := 15;
   FScrollButton.Height := 15;
   fDownButton.Width := 15;
-  fDownButton.Width := 15;
+  fDownButton.Height := 15;
   // So werden alle Unterelemente auf jeden Fall neu gesetzt...
   SetWidth(h);
   SetHeight(w);
@@ -610,7 +621,7 @@ Begin
   Inherited MouseDown(Button, Shift, X, Y);
   If (Not fUpButton.FMouseHover) And (Not fDownButton.FMouseHover) And (Not FScrollButton.FMouseHover) Then Begin
     If FKind = sbVertical Then Begin
-      If FScrollButton.Top + Top < y Then Begin
+      If FScrollButton.Top - Top < y Then Begin
         Position := Position + LargeChange;
       End
       Else Begin
@@ -618,7 +629,7 @@ Begin
       End;
     End
     Else Begin
-      If FScrollButton.left + left < x Then Begin
+      If FScrollButton.left - left < x Then Begin
         Position := Position + LargeChange;
       End
       Else Begin
@@ -656,6 +667,23 @@ Procedure TOpenGL_Scrollbar.MouseUp(Button: TMouseButton; Shift: TShiftState;
 Begin
   Inherited MouseUp(Button, Shift, X, Y);
   FScrolling := false;
+End;
+
+Procedure TOpenGL_Scrollbar.SetVisible(AValue: Boolean);
+Begin
+  Inherited SetVisible(AValue);
+  // Sonst bekommen die Knöpfe weiterhin alle Mausklicks
+  fUpButton.Visible := AValue;
+  fDownButton.Visible := AValue;
+  FScrollButton.Visible := AValue;
+End;
+
+Procedure TOpenGL_Scrollbar.SetEnabled(AValue: Boolean);
+Begin
+  Inherited SetEnabled(AValue);
+  fUpButton.Enabled := AValue;
+  fDownButton.Enabled := AValue;
+  FScrollButton.Enabled := AValue;
 End;
 
 Procedure TOpenGL_Scrollbar.UpdateScrollButtonPosition();
@@ -779,12 +807,8 @@ End;
 
 Procedure TOpenGl_Image.SetImage(Filename: String);
 Begin
-  If Transparent Then Begin
-    fImage := OpenGL_GraphikEngine.LoadGraphikItem(Filename, smClamp);
-  End
-  Else Begin
-    fImage := OpenGL_GraphikEngine.LoadAlphaGraphikItem(Filename, smClamp);
-  End;
+  // Immer mit Alpha laden, Transparent wird erst beim Rendern ausgewertet
+  fImage := OpenGL_GraphikEngine.LoadAlphaGraphikItem(Filename, smClamp);
   UpdateDimension;
 End;
 
@@ -802,6 +826,7 @@ Begin
   Inherited Create(aOwner, FontFile);
   fScrollbar.OnChange := @OnScrollbarChange;
   FItems := TStringList.Create;
+  FItems.Duplicates := dupAccept; // Sonst fehlen bei Sorted = true gleiche Texte
   fScrollbar.top := 0;
   fScrollbar.Max := 0;
   fScrollbar.Visible := false;
@@ -826,6 +851,18 @@ Procedure TOpenGl_Listbox.SetHeight(Value: integer);
 Begin
   Inherited SetHeight(Value);
   fScrollbar.Height := value;
+End;
+
+Procedure TOpenGl_Listbox.SetVisible(AValue: Boolean);
+Begin
+  Inherited SetVisible(AValue);
+  fScrollbar.Visible := AValue And (FItems.Count > trunc((height - 8) / ffont.TextHeight('8')));
+End;
+
+Procedure TOpenGl_Listbox.SetEnabled(AValue: Boolean);
+Begin
+  Inherited SetEnabled(AValue);
+  fScrollbar.Enabled := AValue;
 End;
 
 Destructor TOpenGl_Listbox.destroy;
@@ -961,7 +998,8 @@ Procedure TOpenGl_Listbox.MouseUp(Button: TMouseButton; Shift: TShiftState; X,
 Begin
   Inherited MouseUp(Button, Shift, X, Y);
   If Not fScrollbar.FMouseHover Then Begin
-    ItemIndex := min(FItems.Count - 1, y Div round(ffont.TextHeight('8')) + fTopIndex);
+    // Die 1. Zeile beginnt bei y = 4, siehe OnRender
+    ItemIndex := min(FItems.Count - 1, integer(trunc(max(0, y - 4) / ffont.TextHeight('8'))) + fTopIndex);
   End;
 End;
 
@@ -971,7 +1009,7 @@ Var
   deltaPage: integer;
 Begin
   Inherited KeyUp(Sender, Key, Shift);
-  If Not FFocus Then exit;
+  If (Not FFocus) Or (FItems.Count = 0) Then exit;
   If key = VK_RETURN Then Begin
     DblClick();
   End;
@@ -982,7 +1020,7 @@ Begin
   End;
   If Key = vk_down Then Begin
     ItemIndex := min(FItems.Count - 1, ItemIndex + 1);
-    If (ItemIndex + fTopIndex + 1) * ffont.TextHeight('8') > height - 8 Then Begin
+    If (ItemIndex - fTopIndex + 1) * ffont.TextHeight('8') > height - 8 Then Begin
       fTopIndex := min(fTopIndex + 1, Fitems.count - integer(trunc((height - 8) / ffont.TextHeight('8'))));
     End;
     fScrollbar.Position := fTopIndex;
@@ -990,7 +1028,7 @@ Begin
   If key = VK_NEXT Then Begin
     deltaPage := trunc((height - 8) / ffont.TextHeight('8'));
     ItemIndex := min(FItems.Count - 1, ItemIndex + deltaPage);
-    If (ItemIndex + fTopIndex + 1) * ffont.TextHeight('8') > height - 8 Then Begin
+    If (ItemIndex - fTopIndex + 1) * ffont.TextHeight('8') > height - 8 Then Begin
       fTopIndex := min(fTopIndex + deltaPage, Fitems.count - integer(trunc((height - 8) / ffont.TextHeight('8'))));
     End;
     fScrollbar.Position := fTopIndex;
@@ -1031,7 +1069,7 @@ Begin
   result := i;
   deltaPage := trunc((height - 8) / ffont.TextHeight('8'));
   If fitems.Count - deltaPage > 0 Then Begin
-    fScrollbar.Visible := true;
+    fScrollbar.Visible := Visible;
     fScrollbar.Max := fitems.Count - deltaPage;
   End;
 End;
@@ -1052,6 +1090,7 @@ Procedure TOpenGl_Listbox.Clear();
 Begin
   setlength(FLineColors, 0);
   FItems.Clear;
+  fScrollbar.Position := 0;
   fTopIndex := 0;
   ItemIndex := -1;
   fScrollbar.Visible := false;
@@ -1199,6 +1238,9 @@ Begin
     OpenGL_ASCII_Font.Textout(
       left + (width - round(OpenGL_ASCII_Font.TextWidth(tex))) Div 2,
       top + (height - round(OpenGL_ASCII_Font.TextHeight(tex))) Div 2,
+{$IFNDEF LEGACYMODE}
+      Depth,
+{$ENDIF}
       tex);
   End;
 End;
@@ -1269,7 +1311,7 @@ Begin
       glDisable(GL_DEPTH_TEST);
     End;
     ffont.ColorV3 := FontColor;
-    ffont.Textout(left, top, Caption);
+    RenderText(left, top, Caption);
 {$IFDEF LEGACYMODE}
     glPointSize(ps);
 {$ENDIF}
@@ -1396,23 +1438,18 @@ Procedure TOpenGl_Edit.KeyUp(Sender: TObject; Var Key: Word; Shift: TShiftState
 Begin
   Inherited KeyUp(Sender, Key, Shift);
   If FFocus Then Begin
-    If (key > 31) And (key < 128) Then Begin // Das Mag ein wenig Rabiat sein, Reicht aber aus, da Sonderzeichen der FFont wohl Probleme machen..
-      If (key >= VK_A) And (key <= VK_Z) Then Begin
-        If ssShift In Shift Then Begin
-          Text := text + chr(key);
-        End
-        Else Begin
-          Text := text + chr(key - VK_A + 97); // 97 = Ascii Wert für "a"
+    Case key Of // Das Mag ein wenig Rabiat sein, Reicht aber aus, da Sonderzeichen der FFont wohl Probleme machen..
+      VK_A..VK_Z: Begin
+          If ssShift In Shift Then Begin
+            Text := text + chr(key);
+          End
+          Else Begin
+            Text := text + chr(key - VK_A + 97); // 97 = Ascii Wert für "a"
+          End;
         End;
-      End
-      Else Begin
-        Text := text + chr(key);
-      End;
-    End
-    Else Begin
-      If key = VK_BACK Then Begin
-        text := copy(text, 1, length(text) - 1);
-      End;
+      VK_SPACE, VK_0..VK_9: Text := text + chr(key);
+      VK_NUMPAD0..VK_NUMPAD9: Text := text + chr(key - VK_NUMPAD0 + 48); // 48 = Ascii Wert für "0"
+      VK_BACK: text := copy(text, 1, length(text) - 1);
     End;
   End;
 End;
@@ -1507,10 +1544,10 @@ Begin
   End;
   FFont.Colorv3 := FontColor;
 {$IFDEF LEGACYMODE}
-  FFont.Textout(left + 2 + round(ch), top + 2, tex);
+  RenderText(left + 2 + round(ch), top + 2, tex);
 {$ELSE}
   UseTextureShader;
-  FFont.Textout(Left + 2 + round(ch), Top + 2, tex);
+  RenderText(Left + 2 + round(ch), Top + 2, tex);
   UseTextureShader;
 {$ENDIF}
 End;
@@ -1553,6 +1590,22 @@ End;
 Procedure TOpenGL_BaseFontClass.FSetFontSize(value: Single);
 Begin
   FFont.Size := value;
+End;
+
+Procedure TOpenGl_BaseFontClass.RenderText(x, y: integer; aText: String);
+Begin
+{$IFNDEF LEGACYMODE}
+  // TOpenGL_Font kennt kein Textout mit Depth
+  If FFont Is TOpenGL_ASCII_Font Then Begin
+    TOpenGL_ASCII_Font(FFont).Textout(x, y, Depth, aText);
+    exit;
+  End;
+  If FFont Is TOpenGL_TrueType_Font Then Begin
+    TOpenGL_TrueType_Font(FFont).Textout(x, y, Depth, aText);
+    exit;
+  End;
+{$ENDIF}
+  FFont.Textout(x, y, aText);
 End;
 
 Constructor TOpenGL_BaseFontClass.create(aOwner: TOpenGLControl; FontFile: String

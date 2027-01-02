@@ -59,7 +59,7 @@ Type
     Procedure HandlePingResp(Const aPacket: TMQTTPacket);
     Procedure HandlePuBack(Const aPacket: TMQTTPacket);
     Procedure HandlePUBREC(Const aPacket: TMQTTPacket);
-
+    Procedure HandlePUBCOMP(Const aPacket: TMQTTPacket);
 
     Procedure ResetLCL;
   public
@@ -82,8 +82,12 @@ Procedure TForm1.FormCreate(Sender: TObject);
 Begin
   (*
    * Historie: 0.01 = Initialversion
+   *           0.02 = FIX: Connect request without client identifier was invalid
+   *                  FIX: QoS 0 has a payload, but no packet id, packet id 0 is not allowed
+   *                  FIX: PUBREC was not answered with PUBREL (QoS 2)
+   *                  FIX: receive more than one packet at once
    *)
-  caption := 'MQTT Publisher ver. 0.01';
+  caption := 'MQTT Publisher ver. 0.02';
   edit1.text := '127.0.0.1';
   edit2.text := '1883';
 
@@ -119,7 +123,7 @@ Var
 Begin
   // Wir müssen immer lesen, was der Socket gelesen hat, sonst wirds ganz unschön..
   BytesCount := aSocket.Get(Buffer[0], BuffSize);
-  While BytesCount <> 0 Do Begin
+  While BytesCount > 0 Do Begin
     // TODO: Das könnte man Performanter implementieren ...
     // Die Daten an den Aktuellen Lese Speicher anfügen
     aIndex := length(rBuffer);
@@ -128,8 +132,8 @@ Begin
       rBuffer[aIndex + i] := Buffer[i];
     End;
     BytesCount := aSocket.Get(Buffer[0], BuffSize);
-    // Nach jedem Lesen Versuchen wir ein MQTT Packet zu empfangen.
-    If TryExtractAPacket(aPacket) Then Begin
+    // Nach jedem Lesen Versuchen wir MQTT Packete zu empfangen, es können auch mehrere auf einmal angekommen sein.
+    While TryExtractAPacket(aPacket) Do Begin
       HandlePacket(aPacket);
     End;
   End;
@@ -149,17 +153,18 @@ Begin
   RemainingLength := 0;
   Repeat
     If aPayloadStartIndex > high(rBuffer) Then exit; // Die Länge der Remaining Bytes wurde noch nicht Vollständig eingelesen -> Raus
+    If aPayloadStartIndex > 4 Then Begin // Die Länge ist mit maximal 4 Bytes codiert
+      Log('Error: received invalid packet length.');
+      rBuffer := Nil;
+      exit;
+    End;
     EncodedByte := rBuffer[aPayloadStartIndex];
     RemainingLength := RemainingLength + (EncodedByte And $7F) * Multiplier;
     Multiplier := Multiplier * 128;
-    If (Multiplier > 128 * 128 * 128) Then Begin
-      // TODO: ggf. könnte man hier auch einfach nur den ClientIndex Platt machen und alles Resetten ?
-      Raise exception.create('Error invalid multiplier.');
-    End;
     inc(aPayloadStartIndex); // Switch to next Byte
   Until ((EncodedByte And $80) = 0);
   // Nachricht vollständig empfangen ?
-  If length(rBuffer) < RemainingLength + 2 Then exit;
+  If length(rBuffer) < RemainingLength + aPayloadStartIndex Then exit;
   // Nachricht ist Vollständig -> Auslesen und den Empfangspuffer entsprechend verkürzen
   result := true;
   aPacket.ControlPacketType := (rBuffer[0] Shr 4) And $F;
@@ -179,11 +184,17 @@ Var
   s: String;
   i: Integer;
 Begin
+  If (aPacket.ControlPacketType In [CPT_CONNACK, CPT_PUBACK, CPT_PUBREC, CPT_PUBCOMP]) And
+    (length(aPacket.Payload) < 2) Then Begin
+    Log('Error: got a too short packet of type ' + inttostr(aPacket.ControlPacketType));
+    exit;
+  End;
   Case aPacket.ControlPacketType Of
     CPT_CONNACK: HandleConnAckPacket(aPacket);
     CPT_PINGRESP: HandlePingResp(aPacket);
     CPT_PUBACK: HandlePuBack(aPacket);
     CPT_PUBREC: HandlePUBREC(aPacket);
+    CPT_PUBCOMP: HandlePUBCOMP(aPacket);
   Else Begin
       // Alles was wir nicht kennen wird raus geloggt
       s := '';
@@ -225,9 +236,26 @@ End;
 Procedure TForm1.HandlePUBREC(Const aPacket: TMQTTPacket);
 Var
   id: uint16;
+  a: Array Of Byte;
 Begin
   id := (aPacket.Payload[0] Shl 8) Or aPacket.Payload[1];
   log('Got PubRec for ' + inttostr(id));
+  // Bei QoS 2 muss der Empfang noch mit PUBREL bestätigt werden, danach kommt dann PUBCOMP
+  a := Nil;
+  setlength(a, 4);
+  a[0] := CPT_PUBREL Shl 4 Or 2; // Die Flags sind vorgeschrieben
+  a[1] := 2;
+  a[2] := aPacket.Payload[0];
+  a[3] := aPacket.Payload[1];
+  LTCPComponent1.Send(a[0], length(a));
+End;
+
+Procedure TForm1.HandlePUBCOMP(Const aPacket: TMQTTPacket);
+Var
+  id: uint16;
+Begin
+  id := (aPacket.Payload[0] Shl 8) Or aPacket.Payload[1];
+  log('Got PubComp for ' + inttostr(id));
 End;
 
 Procedure TForm1.ResetLCL;
@@ -271,9 +299,12 @@ Procedure TForm1.Button2Click(Sender: TObject);
 Var
   a: Array Of Byte;
 Begin
-  If Not LTCPComponent1.Connected Then ResetLCL;
+  If Not LTCPComponent1.Connected Then Begin
+    ResetLCL;
+    exit;
+  End;
   a := Nil;
-  setlength(a, 12);
+  setlength(a, 14);
   a[0] := CPT_CONNECT Shl 4;
   a[1] := length(a) - 2; // Das Geht nur, wenn length(a) < 130 ist !
   a[2] := 0; // String of Len 4
@@ -286,6 +317,8 @@ Begin
   a[9] := 2; // Connect Flags [Clean Session]
   a[10] := $7F; // Keep Alive
   a[11] := $FF; // Keep Alive
+  a[12] := 0; // Client Identifier, String of Len 0 (nur mit Clean Session erlaubt)
+  a[13] := 0; // Client Identifier
   LTCPComponent1.Send(a[0], length(a));
 End;
 
@@ -305,7 +338,7 @@ Begin
   If Not LTCPComponent1.Connected Then exit;
   a := Nil;
   Case RadioGroup1.ItemIndex Of
-    0: setlength(a, 2 + 2 + length(edit3.text) + 2);
+    0: setlength(a, 2 + 2 + length(edit3.text) + length(Edit5.Text)); // QoS 0 hat keine Packet Id
     1, 2: setlength(a, 2 + 2 + length(edit3.text) + 2 + length(Edit5.Text));
   End;
   // Header + Flags bauen
@@ -324,21 +357,19 @@ Begin
   For i := 1 To l Do Begin
     a[3 + i] := ord(edit3.text[i]);
   End;
-  id := strtointdef(edit4.text, 0);
-  id := min(65535, id);
-  id := max(0, id);
-  a[4 + l] := (id Shr 8) And $FF;
-  a[4 + l + 1] := id And $FF;
   If RadioGroup1.ItemIndex > 0 Then Begin
-    For i := 1 To length(Edit5.Text) Do Begin
-      a[4 + l + 1 + i] := ord(edit5.text[i]);
-    End;
+    id := strtointdef(edit4.text, 1);
+    id := min(65535, id);
+    id := max(1, id); // Die 0 ist nicht erlaubt
+    a[4 + l] := (id Shr 8) And $FF;
+    a[4 + l + 1] := id And $FF;
+    l := l + 2;
+  End;
+  For i := 1 To length(Edit5.Text) Do Begin
+    a[3 + l + i] := ord(edit5.text[i]);
   End;
   LTCPComponent1.Send(a[0], length(a));
-  Case RadioGroup1.ItemIndex Of
-    0: log('Publish: ' + Edit3.Text);
-    1, 2: log('Publish: ' + Edit3.Text + ' = ' + Edit5.text);
-  End;
+  log('Publish: ' + Edit3.Text + ' = ' + Edit5.text);
 End;
 
 Procedure TForm1.Button5Click(Sender: TObject);

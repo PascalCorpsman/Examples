@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uopengl_animation.pas                                           15.09.2021 *)
 (*                                                                            *)
-(* Version     : 0.14                                                         *)
+(* Version     : 0.15                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -40,6 +40,10 @@
 (*               0.13 - Speedup loading by using TMemorystream ?              *)
 (*               0.14 - CreateOpenGLData mit bereits geladener Textur         *)
 (*                      CloneFromShared                                       *)
+(*               0.15 - FIX: DeleteSprite, crash if the next range is derived *)
+(*                      FIX: RemoveUnusedSubImagex, wrong frames if size or   *)
+(*                           rect differ from the source image                *)
+(*                      FIX: empty / damaged files, images with same name     *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -425,11 +429,25 @@ Begin
 End;
 
 Procedure TOpenGL_Animation.AddRange(Equalize: Boolean);
+Var
+  i, Number: Integer;
 Begin
   fchanged := true;
   setlength(fSprites, Length(fSprites) + 1);
 
-  fSprites[high(fSprites)].Name := 'Sprite ' + inttostr(Length(fSprites));
+  // Nach einem DeleteSprite kann es den Namen schon geben
+  Number := Length(fSprites);
+  i := 0;
+  While i < high(fSprites) Do Begin
+    If fSprites[i].Name = 'Sprite ' + inttostr(Number) Then Begin
+      inc(Number);
+      i := 0;
+    End
+    Else Begin
+      inc(i);
+    End;
+  End;
+  fSprites[high(fSprites)].Name := 'Sprite ' + inttostr(Number);
   fSprites[high(fSprites)].SpriteIndex := -1;
   fSprites[high(fSprites)].AlphaImage := false;
   fSprites[high(fSprites)].Width := 16;
@@ -463,6 +481,18 @@ Var
 Begin
   If Length(fSprites) = 1 Then exit;
   fchanged := true;
+  If (Not fSprites[Index].Derived) And (Index < high(fSprites)) And fSprites[Index + 1].Derived Then Begin
+    // Die folgenden Ranges brauchen die Bilddaten noch -> der nächste Range übernimmt sie
+    RemoveOpenGLData(Index);
+    fSprites[Index + 1].Derived := false;
+    fSprites[Index + 1].Bitmap := fSprites[Index].Bitmap;
+    fSprites[Index + 1].AlphaMask := fSprites[Index].AlphaMask;
+  End
+  Else Begin
+    RemoveOpenGLData(Index, true); // Die Textur muss mit weg, ein neuer Range bekommt evtl. den gleichen Namen
+    fSprites[Index].Bitmap.Free;
+    fSprites[Index].AlphaMask.Free;
+  End;
   For i := Index To High(fSprites) - 1 Do Begin
     fSprites[i] := fSprites[i + 1];
   End;
@@ -527,7 +557,7 @@ Begin
   LastError := '';
   FileVersion := -1;
   stream.Read(FileVersion, sizeof(FileVersion));
-  If FileVersion > TAnimationVersion Then Begin
+  If (FileVersion < 1) Or (FileVersion > TAnimationVersion) Then Begin
     LastError := 'Invalid file version.';
     exit;
   End;
@@ -551,7 +581,19 @@ Begin
   End;
   i := -1;
   stream.Read(i, SizeOf(i));
+  If i < 1 Then Begin
+    Init;
+    LastError := 'Invalid file content.';
+    exit;
+  End;
   setlength(fSprites, i);
+  (*
+   * Hier muss alles was nicht Gespeichert wurde, also Dynamisch ist dennoch initialisiert werden !!
+   * (vor dem Laden, damit Clear bei einer defekten Datei keine fremden Sprites entfernt)
+   *)
+  For i := 0 To high(fSprites) Do Begin
+    fSprites[i].SpriteIndex := -1;
+  End;
   For i := 0 To high(fSprites) Do Begin
     stream.Read(fSprites[i].StartAngle, sizeof(fSprites[i].StartAngle));
     stream.Read(fSprites[i].EndAngle, sizeof(fSprites[i].EndAngle));
@@ -589,10 +631,6 @@ Begin
     stream.Read(fSprites[i].FrameCount, sizeof(fSprites[i].FrameCount));
     stream.Read(fSprites[i].FramesPerRow, sizeof(fSprites[i].FramesPerRow));
     stream.Read(fSprites[i].FramesPerCol, sizeof(fSprites[i].FramesPerCol));
-    (*
-     * Hier muss alles was nicht Gespeichert wurde, also Dynamisch ist dennoch initialisiert werden !!
-     *)
-    fSprites[i].SpriteIndex := -1;
   End;
   Tag := 0;
   result := true;
@@ -634,9 +672,28 @@ Var
   d_index: integer;
   img, i, bw, bh: integer;
   imgName: String;
-  r: TFRect;
   gi: TGraphikItem;
   sp: TSprite;
+
+  // Bestimmen der Texturkoordinaten, Relativ zu Clamp
+  Function TexRect(Const aRect: TRect): TFRect;
+  Begin
+    // Größe des Quellbildes, ohne Bitmap (bereits geladene Textur) ist das die Originalgröße der Textur
+    If assigned(fSprites[d_index].Bitmap) Then Begin
+      bw := fSprites[d_index].Bitmap.Width;
+      bh := fSprites[d_index].Bitmap.Height;
+    End
+    Else Begin
+      bw := gi.OrigWidth;
+      bh := gi.OrigHeight;
+    End;
+    // Umrechnen der Texturkoordinaten gemäß den User Eingaben
+    result.Left := (gi.OrigWidth / gi.StretchedWidth) * aRect.Left / bw;
+    result.Top := (gi.OrigHeight / gi.StretchedHeight) * aRect.Top / bh;
+    result.Right := (gi.OrigWidth / gi.StretchedWidth) * aRect.Right / bw;
+    result.Bottom := (gi.OrigHeight / gi.StretchedHeight) * aRect.Bottom / bh;
+  End;
+
 Begin
   result := False;
   LastError := '';
@@ -648,7 +705,18 @@ Begin
 
   // 1. die Textur Laden
   imgName := fName + 'Sprite' + fSprites[Index].Name;
+  For i := 0 To Index - 1 Do Begin
+    // Bei gleichen Namen würde sonst die Textur des anderen Range verwendet
+    If (Not fSprites[i].Derived) And (fSprites[i].Name = fSprites[Index].Name) Then Begin
+      imgName := imgName + '#' + inttostr(Index);
+      break;
+    End;
+  End;
   If fSprites[Index].Derived Then Begin
+    If fSprites[d_Index].SpriteIndex = -1 Then Begin
+      LastError := 'No Bitmap defined';
+      exit;
+    End;
     img := OpenGL_SpriteEngine.Sprite[fSprites[d_Index].SpriteIndex].Image.Image;
   End
   Else Begin
@@ -696,9 +764,10 @@ Begin
         If fSprites[i].SpriteIndex <> SpriteIndexInvalid Then Begin
           sp := OpenGL_SpriteEngine.Sprite[fSprites[i].SpriteIndex];
           OpenGL_SpriteEngine.RemoveSprite(fSprites[i].SpriteIndex);
+          gi := OpenGL_GraphikEngine.GetInfo(img);
           fSprites[i].SpriteIndex :=
-            OpenGL_SpriteEngine.AddSprite(OpenGL_GraphikEngine.GetInfo(img), sp.Name, fSprites[i].AlphaImage,
-            sp.Rect,
+            OpenGL_SpriteEngine.AddSprite(gi, sp.Name, fSprites[i].AlphaImage,
+            TexRect(fSprites[i].Rect),
             fSprites[i].Width,
             fSprites[i].Height,
             fSprites[i].FramesPerRow,
@@ -718,41 +787,9 @@ Begin
   Try
     // 2. Das Sprite erstellen
     gi := OpenGL_GraphikEngine.GetInfo(img);
-    // Bestimmen der Texturkoordinaten, Relativ zu Clamp
-    r.Top := 0;
-    r.Left := 0;
-    r.Right := gi.OrigWidth / gi.StretchedWidth;
-    r.Bottom := gi.OrigHeight / gi.StretchedHeight;
-
-    // Größe des Quellbildes, ohne Bitmap (bereits geladene Textur) ist das die Originalgröße der Textur
-    If assigned(fSprites[d_index].Bitmap) Then Begin
-      bw := fSprites[d_index].Bitmap.Width;
-      bh := fSprites[d_index].Bitmap.Height;
-    End
-    Else Begin
-      bw := gi.OrigWidth;
-      bh := gi.OrigHeight;
-    End;
-
-    // Umrechnen der Texturkoordinaten gemäß den User Eingaben
-    If fSprites[index].Rect.Left = 0 Then Begin
-      r.Left := 0;
-    End
-    Else Begin
-      r.Left := r.Right / (bw / fSprites[index].Rect.Left);
-    End;
-    If fSprites[index].Rect.Top = 0 Then Begin
-      r.Top := 0;
-    End
-    Else Begin
-      r.Top := r.Bottom / (bh / fSprites[index].Rect.Top);
-    End;
-    r.Bottom := r.Bottom / (bh / fSprites[index].Rect.Bottom);
-    r.Right := r.Right / (bw / fSprites[index].Rect.Right);
-
     fSprites[Index].SpriteIndex :=
       OpenGL_SpriteEngine.AddSprite(gi, fName + imgName, fSprites[index].AlphaImage,
-      r,
+      TexRect(fSprites[index].Rect),
       fSprites[index].Width,
       fSprites[index].Height,
       fSprites[index].FramesPerRow,
@@ -795,7 +832,7 @@ End;
 Function TOpenGL_Animation.GetDerivedIndexOf(Index: integer): Integer;
 Begin
   result := Index;
-  While (Sprite[Result].Derived) Do Begin
+  While (Result > 0) And (Sprite[Result].Derived) Do Begin
     dec(Result);
   End;
 End;
@@ -804,6 +841,7 @@ Function TOpenGL_Animation.RemoveUnusedSubImagex(): Boolean;
 Var
   nFPR, // New Frame Per Row
   nFPC, // New Frame Per Coll
+  fw, fh, // Größe eines Frames im Quellbild
   icnt, // Image Count
   fcnt, // Frame Counter
   SpriteIndex, j, k, cnt: Integer;
@@ -833,6 +871,11 @@ Begin
     NeedContinue := false;
     For j := SpriteIndex To high(fSprites) Do Begin
       If (Not fSprites[j].Derived) And (SpriteIndex <> j) Then break; // Nur tatsächliche Ableitungen werden berücksichtigt
+      If (fSprites[j].FrameOffset < 0) Or (fSprites[j].FrameOffset + fSprites[j].FrameCount > length(Frames)) Then Begin
+        // Ungültige Angaben, da kann nichts optimiert werden
+        NeedContinue := true;
+        break;
+      End;
       For k := fSprites[j].FrameOffset To fSprites[j].FrameOffset + fSprites[j].FrameCount - 1 Do Begin
         Frames[k].used := true;
       End;
@@ -849,14 +892,16 @@ Begin
     For j := 0 To high(Frames) Do Begin
       If Frames[j].used Then inc(cnt);
     End;
-    If NeedContinue Or (cnt = fSprites[SpriteIndex].FramesPerCol * fSprites[SpriteIndex].FramesPerRow) Then Begin
+    If NeedContinue Or (cnt = 0) Or (Not assigned(fSprites[SpriteIndex].Bitmap)) Or (cnt = fSprites[SpriteIndex].FramesPerCol * fSprites[SpriteIndex].FramesPerRow) Then Begin
       inc(SpriteIndex); // Dieses Frame braucht nicht weiter betrachtet zu werden
       Continue;
     End;
     // Es gibt tatsächlich "Einspar" Potential, wir generieren nun das Zielbild
+    fw := fSprites[SpriteIndex].Rect.Width Div fSprites[SpriteIndex].FramesPerRow;
+    fh := fSprites[SpriteIndex].Rect.Height Div fSprites[SpriteIndex].FramesPerCol;
     frame := TBitmap.Create;
-    frame.Width := fSprites[SpriteIndex].Width;
-    Frame.Height := fSprites[SpriteIndex].Height;
+    frame.Width := fw;
+    Frame.Height := fh;
     resimg := TBitmap.Create;
     resAlphaImg := Nil;
     If assigned(fSprites[SpriteIndex].AlphaMask) Then Begin
@@ -864,18 +909,18 @@ Begin
     End;
     // Wir versuchen das Zielbild so "Rechteckig" wie möglich zu machen
     // machen es aber nicht Breiter wie das Alte Bild
-    nFPR := min(cnt Div icnt, fSprites[SpriteIndex].FramesPerRow);
+    nFPR := max(1, min(cnt Div icnt, fSprites[SpriteIndex].FramesPerRow));
     If cnt Mod nFPR = 0 Then Begin
       nFPC := cnt Div nFPR;
     End
     Else Begin
       nFPC := cnt Div nFPR + 1;
     End;
-    resImg.Width := nFPR * fSprites[SpriteIndex].Width;
-    resImg.Height := nFPc * fSprites[SpriteIndex].Height;
+    resImg.Width := nFPR * fw;
+    resImg.Height := nFPc * fh;
     If assigned(resAlphaImg) Then Begin
-      resAlphaImg.Width := nFPR * fSprites[SpriteIndex].Width;
-      resAlphaImg.Height := nFPc * fSprites[SpriteIndex].Height;
+      resAlphaImg.Width := nFPR * fw;
+      resAlphaImg.Height := nFPc * fh;
     End;
     // Nun kopieren wir alle Indexe in das Zielbild um und berechnen die neuen Frame Indexe
     fcnt := 0;
@@ -883,29 +928,30 @@ Begin
       If Frames[j].used Then Begin // index j wird zu index fcnt
         // das passende Frame aus dem Quellbild kopieren
         frame.Canvas.Draw(
-          -(j Mod fSprites[SpriteIndex].FramesPerRow) * fSprites[SpriteIndex].Width + fSprites[SpriteIndex].Rect.Left,
-          -(j Div fSprites[SpriteIndex].FramesPerRow) * fSprites[SpriteIndex].Height + fSprites[SpriteIndex].Rect.Top,
+          -(j Mod fSprites[SpriteIndex].FramesPerRow) * fw - fSprites[SpriteIndex].Rect.Left,
+          -(j Div fSprites[SpriteIndex].FramesPerRow) * fh - fSprites[SpriteIndex].Rect.Top,
           fSprites[SpriteIndex].Bitmap);
         // Und passend ins neue Bild einfügen
         resImg.Canvas.Draw(
-          (fcnt Mod nFPR) * fSprites[SpriteIndex].Width,
-          (fcnt Div nFPR) * fSprites[SpriteIndex].Height,
+          (fcnt Mod nFPR) * fw,
+          (fcnt Div nFPR) * fh,
           Frame);
         If assigned(fSprites[SpriteIndex].AlphaMask) Then Begin
           frame.Canvas.Draw(
-            -(j Mod fSprites[SpriteIndex].FramesPerRow) * fSprites[SpriteIndex].Width + fSprites[SpriteIndex].Rect.Left,
-            -(j Div fSprites[SpriteIndex].FramesPerRow) * fSprites[SpriteIndex].Height + fSprites[SpriteIndex].Rect.Top,
+            -(j Mod fSprites[SpriteIndex].FramesPerRow) * fw - fSprites[SpriteIndex].Rect.Left,
+            -(j Div fSprites[SpriteIndex].FramesPerRow) * fh - fSprites[SpriteIndex].Rect.Top,
             fSprites[SpriteIndex].AlphaMask);
           // Und passend ins neue Bild einfügen
           resAlphaImg.Canvas.Draw(
-            (fcnt Mod nFPR) * fSprites[SpriteIndex].Width,
-            (fcnt Div nFPR) * fSprites[SpriteIndex].Height,
+            (fcnt Mod nFPR) * fw,
+            (fcnt Div nFPR) * fh,
             Frame);
         End;
         Frames[j].newIndex := fcnt;
         inc(fcnt);
       End;
     End;
+    frame.Free;
     // Übernehmen der neuen FrameOffsets und Frame Per Row / Col Indexe
     For j := SpriteIndex To high(fSprites) Do Begin
       If (Not fSprites[j].Derived) And (SpriteIndex <> j) Then break; // Nur tatsächliche Ableitungen werden berücksichtigt
@@ -951,8 +997,13 @@ Var
 Begin
   result := false;
   fs := TMemoryStream.Create();
-  fs.LoadFromFile(Filename);
-  result := LoadFromStream(fs);
+  Try
+    fs.LoadFromFile(Filename);
+    result := LoadFromStream(fs);
+  Finally
+    fs.free;
+  End;
+  If Not result Then exit; // LastError nicht wieder überschreiben
   fName := Filename;
   // Alles Geladen, nun initialisieren wir den OpenGL Teil direkt mal mit
   If InitOpenGLData Then Begin
@@ -960,7 +1011,6 @@ Begin
       CreateOpenGLData(i);
     End;
   End;
-  fs.free;
 End;
 
 Procedure TOpenGL_Animation.CloneFrom(Const Animation: TOpenGL_Animation);

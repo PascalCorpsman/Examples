@@ -73,7 +73,7 @@
     </Target>
     <SearchPaths>
       <IncludeFiles Value="$(ProjOutDir)"/>
-      <OtherUnitFiles Value="..;../../DatenSteuerung;../../Graphik"/>
+      <OtherUnitFiles Value="..;../../DatenSteuerung;../../Graphik;../../data_control;../../graphics"/>
       <UnitOutputDirectory Value="lib/$(TargetCPU)-$(TargetOS)"/>
     </SearchPaths>
     <Parsing>

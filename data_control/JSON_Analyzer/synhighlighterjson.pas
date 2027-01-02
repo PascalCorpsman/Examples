@@ -235,9 +235,9 @@ Begin
   If FLine[Run] = '-' Then
     Inc(Run);
 
-  // ensure that a zero is followed by a dot
+  // ensure that a zero is not followed by an other digit
   If FLine[Run] = '0' Then
-    If FLine[Run + 1] <> '.' Then Begin
+    If FLine[Run + 1] In ['0'..'9'] Then Begin
       FTokenID := tkUnknown;
       While (FLine[Run] <> #32) And Not IsLineEnd(Run) Do
         Inc(Run);

@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uopengl_primitives                                              ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -24,6 +24,7 @@
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - TOpenGL_Box                                           *)
+(*               0.03 - FIX: TOpenGL_Box, normal of the back face             *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uopengl_primitives;
@@ -225,13 +226,13 @@ Begin
   glnormal3f(-1, 0, 0);
   glvertex3f(-fdimx / 2, fdimy / 2, fdimz / 2);
   // Back Face
-  glnormal3f(0, 0, -1);
+  glnormal3f(0, 0, 1);
   glvertex3f(-fdimx / 2, fdimy / 2, fdimz / 2);
-  glnormal3f(0, 0, -1);
+  glnormal3f(0, 0, 1);
   glvertex3f(-fdimx / 2, -fdimy / 2, fdimz / 2);
-  glnormal3f(0, 0, -1);
+  glnormal3f(0, 0, 1);
   glvertex3f(fdimx / 2, -fdimy / 2, fdimz / 2);
-  glnormal3f(0, 0, -1);
+  glnormal3f(0, 0, 1);
   glvertex3f(fdimx / 2, fdimy / 2, fdimz / 2);
   glend();
 End;

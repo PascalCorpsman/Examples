@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* Modbus Client                                                   ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -24,6 +24,8 @@
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Support für Modbus RTU                                *)
+(*               0.03 - FIX: register overview, last register could not be    *)
+(*                      shown, check of the register number                   *)
 (*                                                                            *)
 (******************************************************************************)
 Unit Unit1;
@@ -120,7 +122,7 @@ Begin
   Constraints.MinHeight := Height;
   Constraints.MinWidth := Width;
   edit1.text := '502';
-  fdefcaption := 'Modbus slave ver. 0.02';
+  fdefcaption := 'Modbus slave ver. 0.03';
   caption := fdefCaption;
   fModbus := Nil;
   fUart := Nil;

@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uquadtree                                                       29.07.2025 *)
 (*                                                                            *)
-(* Version     : 0.03                                                         *)
+(* Version     : 0.04                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -25,6 +25,8 @@
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - bufferd queue function                                *)
 (*               0.03 - ADD: Property Count                                   *)
+(*               0.04 - FIX: OnFreeElement was not called for elements in     *)
+(*                      subtrees, capacity < 1 raises an exception            *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uquadtree;
@@ -179,6 +181,7 @@ Constructor TQuadTree.Create(Const aBoundary: TQuadTreeRect; aCapacity: Integer)
 Var
   i: TQuadTreeDirection;
 Begin
+  If aCapacity < 1 Then Raise Exception.Create('TQuadTree.Create: Error, capacity has to be at least 1.');
   fBoundary := aBoundary;
   fCapacity := aCapacity;
   OnFreeElement := Nil;
@@ -203,6 +206,7 @@ Var
 Begin
   If fdivided Then Begin
     For i In TQuadTreeDirection Do Begin
+      fSubtrees[i].OnFreeElement := OnFreeElement; // otherwise the elements of the subtrees are not reported
       fSubtrees[i].free;
       fSubtrees[i] := Nil;
     End;

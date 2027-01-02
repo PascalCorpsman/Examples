@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* utokenizer.pas                                                  ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.06                                                         *)
+(* Version     : 0.07                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -36,6 +36,9 @@
 (*               0.05 - Anpassungen für 64-Bit Systeme                        *)
 (*               0.06 - Fix Bug (mit workaround), letztes Token nicht sauber  *)
 (*                      geparst.                                              *)
+(*               0.07 - FIX: last token was lost, if there are no operators   *)
+(*                      or no seperators, or if a rule (string) is not closed *)
+(*                      FIX: big texts have been slow                         *)
 (*                                                                            *)
 (******************************************************************************)
 Unit utokenizer;
@@ -213,56 +216,30 @@ Var
   akttmp: String; // Die Aktuell gelesenen Zeichen ( Un Formatiert )
   ueber: integer; // Anzahl der im Nächsten Schritt zu überlesenden Zeichen.
   i2: integer; // Zählvariable
+  aPos: integer; // Nächstes noch nicht gelesenes Zeichen in Value
   i: integer; // Zählvariable
   b, bb: Boolean; // Schmiermerker
   fall: Boolean; // ist true wenn gerade ein Token geschrieben wurde.
   incase: Integer; // -1 wenn wir uns normal im Lesen befinden <>-1 wenn wir in einer Rule sind.
 Begin
   erg := Nil;
-  (*
-   * Bugfix 0.05: Der Parser macht irgend einen Mist, Und erkennt das letzte Token nicht sauber
-   *         Wenn man aber lauter Separatoren anfügt und als letztes dann einen Operator, dann gehts.
-   *)
-  If high(Fseperators) <> -1 Then Begin
-    For i := 0 To (Fscanlength Div length(Fseperators[0])) + 1 Do Begin
-      value := value + Fseperators[0];
-    End;
-  End;
-  If high(FOperators) <> -1 Then Begin
-    value := value + FOperators[0];
-  End;
-  (*
-   * Bugfix 0.05: Ende
-   *)
-  setlength(erg, 0); // Initialisieren
+  token := ''; // Initialisieren
   If (High(Frules) <> -1) Or (High(Foperators) <> -1) Or (High(Fseperators) <> -1) Then Begin // Wenn es überhaupt was zu tun gibt.
     incase := -1; // Initialisieren
-    // Die ersten Paar Zeichen können auf einen Schlag eingelesen werden.
-    If Length(Value) > Fscanlength Then Begin
-      akt := copy(value, 1, Fscanlength - 1);
-      delete(value, 1, Fscanlength - 1);
-    End
-    Else Begin
-      akt := value;
-      Value := '';
-    End;
-    token := ''; // Initialisieren
+    aPos := 1; // Initialisieren
+    akt := ''; // Initialisieren
+    akttmp := ''; // Initialisieren
     ueber := 0; // Initialisieren
-    // Zwischenspeichern des eingelesenen Textes Unformatiert
-    akttmp := akt;
-    If Not FCaseSensitive Then akt := lowercase(akt); // Formatierung für nicht Case Sensitiv
-    While Length(Value) <> 0 Do Begin // Arbeiten so lange es noch einen Zu Lesenden text gibt.
+    While (aPos <= Length(Value)) Or (Length(akt) <> 0) Do Begin // Arbeiten so lange es noch einen Zu Lesenden text gibt.
       fall := false;
-      While (Length(Value) <> 0) And (Length(akt) < Fscanlength) Do Begin
+      While (aPos <= Length(Value)) And ((Length(akt) < Fscanlength) Or (akt = '')) Do Begin
         // Weiterlesen im Text.
-        If Length(Value) <> 0 Then Begin
-          If FCaseSensitive Then // Wenn Casesensitive
-            akt := akt + Value[1] // Dann wird Akttmp eigentlich sinnlos.
-          Else
-            akt := akt + lowercase(Value[1]);
-          akttmp := akttmp + Value[1]; // Mitziehen von Akttmp
-          delete(Value, 1, 1); // Löschen des bereits eingelesenen Textes
-        End;
+        If FCaseSensitive Then // Wenn Casesensitive
+          akt := akt + Value[aPos] // Dann wird Akttmp eigentlich sinnlos.
+        Else
+          akt := akt + lowercase(Value[aPos]);
+        akttmp := akttmp + Value[aPos]; // Mitziehen von Akttmp
+        inc(aPos);
       End;
       //********************************************
       If Incase = -1 Then Begin
@@ -376,9 +353,10 @@ Begin
             i2 := 1;
             bb := true;
             While bb And (i2 <= length(Frules[i].BeginChar)) Do Begin
-              If i2 + length(Frules[i].EndChar) > length(akt) Then
-                Raise exception.create('Error in Tokenizer (Scan, end rule detection ) , please kontakt the Programmer !!!');
-              If FCaseSensitive Then Begin // wieder die Case Sensitiv sache
+              If i2 + length(Frules[i].EndChar) > length(akt) Then Begin
+                bb := false; // Der Text ist zu Ende
+              End
+              Else If FCaseSensitive Then Begin // wieder die Case Sensitiv sache
                 If akt[i2 + length(Frules[i].EndChar)] <> Frules[i].BeginChar[i2] Then bb := false; // Wenn die Zeicehn nicht Gleich sind
               End
               Else Begin
@@ -432,22 +410,12 @@ Begin
       delete(akttmp, 1, 1);
     End;
   End;
-  (*
-  Ist das Letze Zeichen ein Seperator wird dies oben nicht erkannt ...
-  *)
-  For i := 0 To High(Fseperators) Do
-    If Akt = Fseperators[i] Then
-      akt := '';
   // Wenn am schlus was Übrig ist mus das noch geadet werden
-  If (length(Token) <> 0) Or (length(akt) <> 0) Then Begin
+  If length(Token) <> 0 Then Begin
     setlength(erg, high(erg) + 2); // Den token ins Ergebniss anhängen
-    erg[high(erg)].Value := Token + akt; // Den token ins Ergebniss anhängen
+    erg[high(erg)].Value := Token; // Den token ins Ergebniss anhängen
   End;
   Result := erg; // Zurückgeben des Ergebnisses.
-  (*
-   * Bugfix 0.05: (siehe erste Zeilen von Scan)
-   *)
-  setlength(result, high(result));
 End;
 
 (*

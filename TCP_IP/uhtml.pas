@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uhtml.pas                                                       04.03.2021 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Autor       : Corpsman                                                     *)
 (*                                                                            *)
@@ -28,6 +28,13 @@
 (* Warranty    : There is no warranty, use at your own risk.                  *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - Fix: endless loop / AV on truncated or empty content  *)
+(*                      Fix: ' and // in normal text swallowed the following  *)
+(*                      tags                                                  *)
+(*                      Fix: <br/> (without space), single quoted attribute   *)
+(*                      values                                                *)
+(*                      Fix: content of <script> and <style> is no html       *)
+(*                      Fix: line numbers in error messages                   *)
 (*                                                                            *)
 (* Known Bugs  : none                                                         *)
 (*                                                                            *)
@@ -115,6 +122,7 @@ Type
   TTextElement = Class(THTMLElement)
   private
     fText: String;
+    fRawEndTag: String; // Wenn gesetzt, geht der Text bis zu diesem Tag (<script>, <style>)
     Procedure parse(); override;
   public
     Property Text: String read fText;
@@ -209,8 +217,9 @@ Var
    * Dieser Lexer Zerlegt nach folgenden Mustern
    * Seperatoren = [#0 .. #32] Trennen Tokens werden aber übersprungen
    * Operatoren =
-   * [<, >, =, <!--, -->]
+   * [<, >, =, <!--, -->, />]
    *
+   * '' = Ende des Textes erreicht, oder ein String ohne Ende
    *)
 
 Function PopToken(): String;
@@ -224,13 +233,14 @@ Begin
     If aContent[aIndex] = #10 Then inc(aline);
     inc(aIndex);
   End;
-  // Lesen wir ein ", dann handelt es sich um einen String, dieser wird wieder durch ein "
-  // Beendet
-  inString := aContent[aIndex] = '"';
+  If aIndex > length(aContent) Then exit;
+  // Lesen wir ein " oder ', dann handelt es sich um einen String, dieser wird wieder durch das
+  // gleiche Zeichen Beendet
+  inString := aContent[aIndex] In ['"', ''''];
   If inString Then Begin
     For i := aIndex + 1 To length(aContent) Do Begin
-      If aContent[aIndex] = #10 Then inc(aline);
-      If aContent[i] = '"' Then Begin
+      If aContent[i] = #10 Then inc(aline);
+      If aContent[i] = aContent[aIndex] Then Begin
         result := copy(aContent, aIndex, i - aIndex + 1);
         aIndex := i + 1;
         break;
@@ -240,7 +250,8 @@ Begin
   Else Begin
     // Wir Lesen bis ein Separator oder ein Operator kommt
     For i := aIndex To length(aContent) Do Begin
-      If (aContent[i] <= ' ') Or (aContent[i] In ['<', '>', '=', '-']) Then Begin
+      If (aContent[i] <= ' ') Or (aContent[i] In ['<', '>', '=', '-']) Or
+        ((aContent[i] = '/') And (aContent[i + 1] = '>')) Then Begin
         (*
          * Hier gibt es 2 Fälle
          * 1. Das Ergebnis ist direht ein Separator
@@ -282,36 +293,30 @@ Begin
         End;
       End;
     End;
+    If result = '' Then Begin // Das Token wird durch das Ende des Textes beendet
+      result := copy(aContent, aIndex, length(aContent));
+      aIndex := length(aContent) + 1;
+    End;
   End;
 End;
 
-Function PopText(): String;
+(*
+ * Liest den Text bis zum nächsten "<", oder wenn RawEndTag gesetzt ist bis "</RawEndTag"
+ *)
+
+Function PopText(RawEndTag: String): String;
 Var
   oline, i: integer;
-  instring, block: Boolean;
-  //dbg: String; // Debug
 Begin
   oline := ALine;
   result := '';
   If LError <> '' Then exit;
-  //dbg := '';
-  instring := false;
-  block := false;
   For i := aIndex To length(aContent) Do Begin
-    //dbg := dbg + aContent[i];
-    If (aContent[i] = '/') And (aContent[i + 1] = '/') Then Begin
-      block := true;
-    End;
-    If aContent[i] = '''' Then Begin
-      instring := Not instring;
-    End;
     If aContent[i] = #10 Then Begin
       inc(aline);
-      block := false;
     End;
-    If (aContent[i] = '<') And (aContent[i + 1] = '/') // Ein Text wird beendet durch den start eines neuen Elements
-    Or ((Not instring) And (Not block) And ((aContent[i] = '<')))
-      Then Begin
+    If (aContent[i] = '<') And ((RawEndTag = '') Or
+      (lowercase(copy(aContent, i + 1, length(RawEndTag) + 1)) = '/' + RawEndTag)) Then Begin
       result := copy(aContent, Aindex, i - Aindex);
       Aindex := Aindex + length(result);
       exit;
@@ -379,7 +384,7 @@ End;
 
 Procedure TTextElement.parse();
 Begin
-  fText := PopText();
+  fText := PopText(fRawEndTag);
 End;
 
 Function TTextElement.ToString(FrontSpace: String; IncludeComments: Boolean): String;
@@ -548,6 +553,12 @@ Begin
         aToken := TTextElement.Create();
       End;
     End;
+    If ((lName = 'script') Or (lName = 'style')) And (l1 <> '<!--') Then Begin
+      // Der Inhalt ist kein HTML
+      aToken.free;
+      aToken := TTextElement.Create();
+      TTextElement(aToken).fRawEndTag := lName;
+    End;
     setlength(fContent, high(fContent) + 2);
     fContent[high(fContent)] := aToken;
     aToken.Parse();
@@ -592,6 +603,12 @@ Begin
    * Wenn aber nach den Attributen das Element direkt beendet werden soll, dann kann auch /> stehen
    *)
   While (l1 <> '>') And (l1 <> '/') Do Begin
+    If l1 = '' Then Begin
+      If LError = '' Then Begin
+        LError := 'Error, reached end of text, while parsing attributes of <' + fName + '> in line [' + inttostr(ALine) + ']';
+      End;
+      exit;
+    End;
     (*
      * Liest Attribute eines Elementes ein, da gibt es 2 Formen
      * Leere Attribute, Attribute mit Wert

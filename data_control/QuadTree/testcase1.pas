@@ -22,12 +22,12 @@ Uses
   Classes, SysUtils, fpcunit, testutils, testregistry, uquadtree;
 
 Const
-  SimulationRect: TQuadRect = (
+  SimulationRect: TQuadTreeRect = (
     TopLeft: (x: - 10; y: - 10);
     BottomRight: (x: 10; y: 10)
     );
   SimulationCapacity = 5;
-  TopRightRect: TQuadRect = (
+  TopRightRect: TQuadTreeRect = (
     TopLeft: (x: 0; y: - 10);
     BottomRight: (x: 10; y: 0)
     );
@@ -41,6 +41,8 @@ Type
   TTestCase1 = Class(TTestCase)
   private
     dut: TIntQuadTree;
+    FreedElements: integer;
+    Procedure OnFreeElement(Sender: TObject; Var aElement: TIntQuadTree.TQuadTreeElement);
   protected
     Procedure SetUp; override;
     Procedure TearDown; override;
@@ -54,6 +56,7 @@ Type
     Procedure RandomMassTest;
     Procedure RandomPartialMassTest;
     Procedure RandomPartialMassTestWithBuffer;
+    Procedure OnFreeElementIsCalledForAllElements;
   End;
 
 Implementation
@@ -116,7 +119,7 @@ Begin
   e.Position := SimulationRect.TopLeft;
   AssertTrue(dut.Add(e));
   res := dut.Query(
-    QuadRect(v2(0, 0), v2(10, 10))
+    QuadTreeRect(v2(0, 0), v2(10, 10))
     );
   AssertTrue(res = Nil);
 End;
@@ -187,7 +190,7 @@ Begin
       random(20) - 10,
       random(20) - 10
       );
-    If QuadRectContainsPoint(TopRightRect, e.Position) Then Begin
+    If QuadTreeRectContainsPoint(TopRightRect, e.Position) Then Begin
       inc(ptsCnt);
     End;
     AssertTrue('Error, could not add element.', dut.Add(e));
@@ -218,7 +221,7 @@ Begin
       random(20) - 10,
       random(20) - 10
       );
-    If QuadRectContainsPoint(TopRightRect, e.Position) Then Begin
+    If QuadTreeRectContainsPoint(TopRightRect, e.Position) Then Begin
       inc(ptsCnt);
     End;
     AssertTrue('Error, could not add element.', dut.Add(e));
@@ -231,6 +234,35 @@ Begin
   AssertEquals(ptsCnt, bufCnt);
   // TODO: hier könnte ggf. noch geprüft werden ob e.Data auch alles stimmt
 
+End;
+
+Procedure TTestCase1.OnFreeElement(Sender: TObject;
+  Var aElement: TIntQuadTree.TQuadTreeElement);
+Begin
+  FreedElements := FreedElements + 1;
+End;
+
+Procedure TTestCase1.OnFreeElementIsCalledForAllElements;
+Const
+  Cnt = 1000;
+Var
+  e: TIntQuadTree.TQuadTreeElement;
+  i: Integer;
+Begin
+  RandSeed := 45;
+  dut.OnFreeElement := @OnFreeElement;
+  For i := 0 To Cnt - 1 Do Begin
+    e.Data := i;
+    e.Position := v2(
+      random(20) - 10,
+      random(20) - 10
+      );
+    AssertTrue('Error, could not add element.', dut.Add(e));
+  End;
+  FreedElements := 0;
+  dut.Clear;
+  AssertEquals(Cnt, FreedElements);
+  AssertEquals(0, dut.Count);
 End;
 
 Procedure TTestCase1.SetUp;

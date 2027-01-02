@@ -8,6 +8,9 @@ Unit delforengine;
  * Modified by Corpsman, to Support Identifier Caseing 21.04.2021
  * Modified by Corpsman, to Support "deprecated" as Key word 21.09.2021
  * Modified by Corpsman, Fix Crash, when prefix spaces are to long 16.11.2021
+ * Modified by Corpsman, to Support Type, Var, Const inside of Class and Record, 30.12.2026
+ *                       generic methods, constraints, "strict", methods in records
+ *                       and compiler directive "if"
  *)
 
 {$IFDEF FPC}
@@ -292,6 +295,9 @@ Procedure TDelforParser.Add(Buff: PChar);
 Var
   AWord: Array[0..Maxline] Of Char;
 Begin
+  // All buffers have the size Maxline, and formatting can insert additional spaces
+  If StrLen(Buff) > Maxline Div 4 Then
+    Raise EFormatException.Create('Line to long to reformat');
   PrevLine := TLineFeed.Create(0); {New(TLineFeed, Create(-1));}
   FileText.Add(PrevLine);
   If ReadingAsm Then
@@ -358,7 +364,7 @@ Begin
       Self.Add(StrCopy(Buff, ''))
     Else
       For I := 0 To Count - 1 Do Begin
-        StrCopy(Buff, PChar(Strings[I]));
+        StrLCopy(Buff, PChar(Strings[I]), Maxline);
         Self.Add(Buff);
         If Assigned(OnProgress) Then Begin
           inc(k);
@@ -505,6 +511,35 @@ Var
       inc(P);
     Dec(P);
   End;
+
+  (*
+   * ">>" is the shift operator, as long as it does not close two generics "TList<TList<T>>"
+   *)
+  Function IsShiftRight: Boolean;
+  Var
+    Index, Open: Integer;
+    Before: TPascalWord;
+  Begin
+    Open := 0;
+    Index := FileText.Count - 1;
+    While (Index >= 0) And (Open < 2) Do Begin
+      Before := TPascalWord(FileText[Index]);
+      Case Before.ReservedType Of
+        rtNothing, rtReserved, rtComma, rtDot, rtLineFeed, rtComment: ; // part of a type
+        rtLogOper: If StrComp(Before.Expression, '<') = 0 Then
+            inc(Open)
+          Else If StrComp(Before.Expression, '>') = 0 Then
+            Dec(Open)
+          Else
+            Break;
+      Else
+        Break;
+      End;
+      Dec(Index);
+    End;
+    Result := Open < 2;
+  End;
+
 Begin
   P := Source;
   checkPrintable(P);
@@ -587,16 +622,18 @@ Begin
       inc(P);
     If strLComp(P, ':=', 2) = 0 Then
       inc(P);
-    If SupportCOperands Then Begin
-      If strLComp(P, '+=', 2) = 0 Then
-        inc(P);
-      If strLComp(P, '-=', 2) = 0 Then
-        inc(P);
-      If strLComp(P, '*=', 2) = 0 Then
-        inc(P);
-      If strLComp(P, '/=', 2) = 0 Then
-        inc(P);
-    End;
+    If (strLComp(P, '<<', 2) = 0) Or (strLComp(P, '><', 2) = 0) Or (strLComp(P, '**', 2) = 0) Or
+      ((strLComp(P, '>>', 2) = 0) And IsShiftRight) Then
+      inc(P);
+    // The C-Operands always need to be one token, "+ =" would not compile anymore
+    If strLComp(P, '+=', 2) = 0 Then
+      inc(P);
+    If strLComp(P, '-=', 2) = 0 Then
+      inc(P);
+    If strLComp(P, '*=', 2) = 0 Then
+      inc(P);
+    If strLComp(P, '/=', 2) = 0 Then
+      inc(P);
     If strLComp(P, '..', 2) = 0 Then
       inc(P);
     If strLComp(P, '(.', 2) = 0 Then Begin
@@ -714,6 +751,7 @@ Type
   End;
 Const
   MaxStack = 150;
+  MaxStackStack = 9; // Maximum nesting of compiler directives
 Type
   TStackArray = Array[0..MaxStack] Of TRec;
   TStackStackRec = Record
@@ -729,7 +767,7 @@ Var
   PrevPrevLine: TLineFeed;
   stack: TStackArray;
   stackptr: Integer;
-  StackStack: Array[0..2] Of TStackStackRec;
+  StackStack: Array[0..MaxStackStack] Of TStackStackRec;
   StackStackPtr: Integer;
   WrapIndent: Boolean;
   interfacePart: Boolean;
@@ -945,6 +983,12 @@ Var
     Until (Result = Nil) Or (Result.ReservedType <> rtComment);
   End;
 
+  Function IsWord(PascalWord: TPascalWord; Const aWord: String): Boolean;
+  Begin
+    Result := (PascalWord <> Nil) And (PascalWord.WordType = wtWord) And
+      (PascalWord.Expression <> Nil) And (StrIComp(PascalWord.Expression, PChar(aWord)) = 0);
+  End;
+
   Function InsertBlankLines(atIndex, NLines: Integer): TLineFeed;
   Var
     J: Integer;
@@ -971,12 +1015,12 @@ Var
   Begin
     If (prev <> Nil) Then Begin
       k := 1;
-      If prev.ReservedType = rtClass Then Begin
-        k := 2;
-        Prev2 := GetWord(I - 2);
-      End
-      Else
-        Prev2 := prev;
+      Prev2 := prev;
+      // "Class" and "Generic" belong to the procedure, the blank lines have to be in front of them
+      While (Prev2 <> Nil) And ((Prev2.ReservedType = rtClass) Or IsWord(Prev2, 'generic')) Do Begin
+        inc(k);
+        Prev2 := GetWord(I - k);
+      End;
       If (Prev2 <> Nil) And (Prev2.ReservedType <> rtLineFeed) Then Begin
         PrevLine := InsertBlankLines(I - k, 2);
         prev := PrevLine;
@@ -1052,7 +1096,7 @@ Var
     Var
       PasWord: TPascalWord;
       PrevPasWord: TPascalWord;
-      Buff: Array[0..200] Of Char;
+      Buff: Array[0..Maxline] Of Char;
     Begin
       prev := GetWord(I - 1);
       If (prev <> Nil) And (prev.ReservedType = rtComment)
@@ -1108,6 +1152,51 @@ Var
           FileText.AtFree(I + 1);
         End;
       End;
+    End;
+
+    (*
+     * A Type, Var or Const section inside of a class or record has no own "End",
+     * it ends with the next visibility or the next method.
+     *)
+    Procedure CloseMemberSection;
+    Begin
+      If (stackptr >= 1) And (GetStackTop In [rtVar, rtType]) And
+        (stack[stackptr - 1].RT In [rtClass, rtClassDecl, rtRecord]) Then
+        Pop;
+    End;
+
+    (*
+     * If "<" starts the parameters of a generic: "<T: Class, Constructor; U: Record>" inside of it
+     * no reserved word opens a block, ";" does not end the declaration and ">=" is ">" + "=".
+     *)
+    Procedure CheckGenericParams;
+    Var
+      Start, Depth, n: Integer;
+      Param: TPascalWord;
+    Begin
+      Depth := 0;
+      n := 0;
+      Repeat
+        Param := GetWord(I + n);
+        If (Param = Nil) Or (Param.ReservedType In [rtLeftBr, rtRightBr, rtLeftHook, rtEquals, rtEqualOper]) Then
+          Exit;
+        If Param.ReservedType = rtLogOper Then Begin
+          If StrComp(Param.Expression, '<') = 0 Then
+            inc(Depth)
+          Else
+            Dec(Depth);
+        End;
+        inc(n);
+      Until Depth = 0;
+      For Start := I + 1 To I + n - 1 Do Begin
+        Param := GetWord(Start);
+        Case Param.ReservedType Of
+          rtClass, rtRecord, rtInterface, rtProcedure: Param.SetReservedType(rtReserved);
+          rtSemiColon: Param.SetReservedType(rtComma);
+        End;
+      End;
+      If StrComp(Param.Expression, '>=') = 0 Then
+        Param.SetReservedType(rtEquals);
     End;
 
     Procedure ComplexIfElse;
@@ -1235,9 +1324,11 @@ Var
             End;
           rtClass: Begin
               next := GetNextNoComment(I, k);
-              If Not ((next <> Nil) And (next.ReservedType In [rtProcedure,
-                rtProcDeclare, rtOf])) Then
-              {not a "class function" or "class of" declaration} Begin
+              If Not ((next <> Nil) And ((next.ReservedType In [rtProcedure,
+                rtProcDeclare, rtOf]) Or IsWord(next, 'generic') Or
+                ((next.ReservedType = rtVar) And (prev <> Nil) And
+                (prev.ReservedType <> rtEquals)))) Then
+              {not a "class function", "class var" or "class of" declaration} Begin
                 WrapIndent := False;
                 Push(rtClassDecl, nIndent, 1);
                 {first assume that it is a class declaration
@@ -1299,13 +1390,20 @@ Var
               inc(nIndent);
               WrapIndent := False;
             End;
-          rtPrivate:
-            If Not (GetStackTop In [rtClass, rtClassDecl]) Then
-              PascalWord.SetReservedType(rtNothing)
-            Else If prev.ReservedType = rtLineFeed Then Begin
-              DecPrevIndent;
-              WrapIndent := False;
+          rtPrivate: Begin
+              CloseMemberSection;
+              If Not (GetStackTop In [rtClass, rtClassDecl, rtRecord]) Then
+                PascalWord.SetReservedType(rtNothing)
+              Else If (prev.ReservedType = rtLineFeed) Or
+                (IsWord(prev, 'strict') And (GetWord(I - 2) = PrevLine)) Then Begin
+                DecPrevIndent;
+                WrapIndent := False;
+              End;
             End;
+          rtLogOper:
+            If (StrComp(PascalWord.Expression, '<') = 0) And
+              (GetStackTop In [rtType, rtProcedure, rtProcDeclare]) Then
+              CheckGenericParams;
           rtOf: Begin
               Case GetStackTop Of
                 rtCase: Begin
@@ -1432,11 +1530,18 @@ Var
                   Dec(J);
                   Prev1 := Tpascalword(FileText.Items[J]); // -----------------------------------------------------------
                 End;
-                functdeclare := (Prev1 <> Nil) And (Prev1.ReservedType In
-                  [rtEquals, rtColon]);
+                functdeclare := (Prev1 <> Nil) And ((Prev1.ReservedType In
+                  [rtEquals, rtColon]) Or IsWord(Prev1, 'to')); {to = "reference to function"}
               End
               Else
                 functdeclare := False;
+              If Not functdeclare Then Begin
+                CloseMemberSection;
+                If GetStackTop = rtClassDecl Then Begin
+                  Pop;
+                  Push(rtClass, nIndent, 1);
+                End;
+              End;
               NoBlankLine := False;
               If Not functdeclare Then Begin
                 k := 0;
@@ -1461,7 +1566,7 @@ Var
                 End;
               End;
               If Not (functdeclare Or interfacePart Or
-                (GetStackTop = rtClass)) Then Begin
+                (GetStackTop In [rtClass, rtRecord])) Then Begin
                 If Not HasType(rtProcedure) Then Begin
                   If (nIndent > 0) Then Begin
                     nIndent := 0;
@@ -1489,7 +1594,7 @@ Var
                 Push(rtProcedure, nIndent, 0);
               End
               Else Begin
-                If (Not functdeclare) And (Not (GetStackTop = rtClass)) Then Begin
+                If (Not functdeclare) And (Not (GetStackTop In [rtClass, rtRecord])) Then Begin
                   nIndent := 0;
                   SetPrevIndent;
                 End;
@@ -1629,12 +1734,12 @@ Var
                   (PascalWord.WordType In [wtFullOutComment,
                   wtHalfOutComment]) Then
                   PrevLine.nSpaces := PrevLine.oldnSpaces
-                Else Begin
+                Else If GetWord(I - 1) = PrevLine Then Begin {only the first comment of a line moves the line}
                   If PrevOldNspaces >= 0 Then
                     PrevLine.nSpaces := PrevLine.nSpaces +
                       (PrevLine.oldnSpaces - PrevOldNspaces)
-                  Else
-                    PrevOldNspaces := PrevLine.oldnSpaces;
+                  Else {the following lines of the comment are not wrapped, but need the same offset}
+                    PrevOldNspaces := PrevLine.oldnSpaces - NTmp * SpacePerIndent;
                 End;
               End
               Else If AlignComments And (PascalWord.WordType = wtFullComment) Then Begin
@@ -1671,7 +1776,7 @@ Var
             End;
           rtCompIf: Begin
               inc(StackStackPtr);
-              If (StackStackPtr <= 2) Then Begin
+              If (StackStackPtr <= MaxStackStack) Then Begin
                 StackStack[StackStackPtr].stack := stack;
                 StackStack[StackStackPtr].stackptr := stackptr;
                 StackStack[StackStackPtr].ProcLevel := ProcLevel;
@@ -1679,7 +1784,7 @@ Var
               End;
             End;
           rtCompElse: Begin
-              If (StackStackPtr >= 0) And (StackStackPtr <= 2) Then Begin
+              If (StackStackPtr >= 0) And (StackStackPtr <= MaxStackStack) Then Begin
                 stack := StackStack[StackStackPtr].stack;
                 stackptr := StackStack[StackStackPtr].stackptr;
                 ProcLevel := StackStack[StackStackPtr].ProcLevel;
@@ -1944,9 +2049,14 @@ Begin
       For j := i + 1 To FileText.Count - 1 Do Begin
         If (TPascalWord(FileText[j]) Is TExpression) And (lowercase(TExpression(FileText[j]).FExpression) = 'for') Then Begin
           e := TExpression(FileText[j]);
-          e.FReservedType := rtReserved; // Umschreiben, das das For nicht wie eine While verwendet wird.
+          If j = i + 1 Then
+            e.FReservedType := rtReserved // Umschreiben, das das For nicht wie eine While verwendet wird.
+          Else
+            e.FReservedType := rtHelper; // Wie oben, aber nach der ) mit Leerzeichen
           break;
         End
+        Else If (TPascalWord(FileText[j]) Is TExpression) And (j <= i + 5) Then
+          continue // Class Helper (TAncestor) For
         Else
           break;
       End;
@@ -1966,7 +2076,8 @@ Begin
      * Hack eingefügt by Corpsman, der alle Bezeichner "Gleich" Formatiert
      *)
     If IdentifierCaseing <> idUnchanged Then Begin
-      If (TPascalWord(FileText[i]) Is TExpression) And (TExpression(FileText[i]).FReservedType = rtNothing) Then Begin
+      If (TPascalWord(FileText[i]) Is TExpression) And (TExpression(FileText[i]).FReservedType = rtNothing) And
+        (TExpression(FileText[i]).FWordType = wtWord) Then Begin // Strings müssen unverändert bleiben
         s := TExpression(FileText[i]).GetExpression;
         Case IdentifierCaseing Of
           idSameAsFirstOccurence: Begin
@@ -2108,9 +2219,9 @@ Begin
     wtCompDirective: Begin
         P := StrLower(StrCopy(Buf, Expression));
         If P <> Nil Then Begin
-          If StrLIComp(P, '{$ifdef', 7) = 0 Then
-            SetReservedType(rtCompIf)
-          Else If StrLIComp(P, '{$ifndef', 8) = 0 Then
+          If StrLIComp(P, '{$ifend', 7) = 0 Then
+            SetReservedType(rtCompEndif)
+          Else If StrLIComp(P, '{$if', 4) = 0 Then {if, ifdef, ifndef, ifopt}
             SetReservedType(rtCompIf)
           Else If StrLIComp(P, '{$else', 6) = 0 Then
             SetReservedType(rtCompElse)
@@ -2178,6 +2289,8 @@ Begin
               Then Begin
               SetReservedType(rtEqualOper);
             End
+            Else If (StrComp(P, '**') = 0) Then
+              SetReservedType(rtMathOper)
             Else Begin
               If (P^ = '<') Or (P^ = '>') Then
                 {if p in > < <> >=  <= =}

@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uopengl_camera.pas                                              13.05.2025 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -25,6 +25,9 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: camera was not initialized until first Reset     *)
+(*                      FIX: RenderGizmo was not visible with negative size   *)
+(*                      FIX: LoadFromStream did not reject empty streams      *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uopengl_camera;
@@ -134,7 +137,7 @@ Begin
   // 1. Übernehmen der SetCam Rotation Matrix, aber mit "eigener" Position
   mv[3, 0] := 0;
   mv[3, 1] := 0;
-  mv[3, 2] := -aSize;
+  mv[3, 2] := -abs(aSize); // Der Gizmo muss immer vor der Kamera liegen
   glMultMatrixf(@mv);
 
   // Eigentlichen Rendern des Gizmo
@@ -186,7 +189,7 @@ Begin
   aFileVersion := -1;
 
   aStream.Read(aFileVersion, sizeof(aFileVersion));
-  If aFileVersion > FileVersion Then exit;
+  If (aFileVersion < 1) Or (aFileVersion > FileVersion) Then exit;
   result := true;
 
   aStream.Read(fDefPos, sizeof(fDefPos));
@@ -203,6 +206,7 @@ Begin
   fDefPos := aPos;
   fDefTarget := aTarget;
   fDefUp := aUp;
+  Reset;
 End;
 
 Procedure TOpenGLCamera.Reset;

@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* umultipartformdatastream.pas                                    ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -23,6 +23,8 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - Fix: AddFile sent the complete local path as filename *)
+(*                      Fix: range check error on empty fields                *)
 (*                                                                            *)
 (******************************************************************************)
 (* Inspiration: https://bbs.csdn.net/topics/360157293                         *)
@@ -131,7 +133,7 @@ Begin
   End;
   Write(sFormFieldInfo[1], Length(sFormFieldInfo));
 
-  Write(Content[1], Length(Content));
+  If Content <> '' Then Write(Content[1], Length(Content));
 End;
 
 Procedure TMultiPartFormDataStream.AddFile(Const FieldName, FileName,
@@ -141,7 +143,7 @@ Var
 Begin
   FileStream := TFileStream.Create(FileName, fmOpenRead Or fmShareDenyWrite);
   Try
-    AddFile(FieldName, FileName, ContentType, FileStream);
+    AddFile(FieldName, ExtractFileName(FileName), ContentType, FileStream); // Der lokale Pfad geht den Server nichts an
   Finally
     FileStream.Free;
   End;

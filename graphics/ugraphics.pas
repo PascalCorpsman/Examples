@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uGraphiks.pas                                                   ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.17                                                         *)
+(* Version     : 0.18                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -46,6 +46,12 @@
 (*                      in pf32Bit mode                                       *)
 (*               0.16 - added DownsampleOpaque                               *)
 (*               0.17 - added DownsampleMasked and ComposeBitmapLayers        *)
+(*               0.18 - FIX: HSLToFPColor, Binarisate gave transparent colors *)
+(*                      FIX: Stretchdraw, RotateDegrees, MulImage, Aberration *)
+(*                           sample pixel centers (images were shifted by     *)
+(*                           up to 1 pixel, crash on 1 pixel sized dest)      *)
+(*                      FIX: endless loop in FloodFill                        *)
+(*                      FIX: MulImage of 2 images darkened the result by 1    *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -560,7 +566,7 @@ Begin
   result.Red := clamp(round(r * 255), 0, 255) Shl 8;
   result.Green := clamp(round(g * 255), 0, 255) Shl 8;
   result.Blue := clamp(round(b * 255), 0, 255) Shl 8;
-  result.Alpha := 255 Shr 8;
+  result.Alpha := 255 Shl 8;
 End;
 
 Function RGBAtoLuminanz(Value: TRGBA): Byte;
@@ -758,8 +764,8 @@ Begin
   result.Green := 0;
   result.Blue := 0;
   result.Alpha := 0;
-  xi := trunc(x);
-  yi := trunc(y);
+  xi := floor(x); // Nicht trunc, sonst sind fx, fy bei Koordinaten < 0 negativ
+  yi := floor(y);
   // Alle Modi, welche die 4 Nachbarpixel benötigen
   (*
    * Das Problem ist das ein Pixel Links oben Angeschlagen ist und nicht Mittig
@@ -855,12 +861,26 @@ Begin
   End;
 End;
 
+(*
+ * Wie GetPixel, aber in Bildkoordinaten: das Pixel [0, 0] reicht von 0 bis 1, seine Mitte ist 0.5
+ *)
+
+Function GetPixelCentered(Const Image: TLazIntfImage; x, y: Single; wMode: TWrapMode; iMode: TInterpolationMode): TFPColor;
+Begin
+  If iMode = imNone Then Begin
+    result := GetPixel(Image, x, y, wMode, iMode);
+  End
+  Else Begin
+    result := GetPixel(Image, x - 0.5, y - 0.5, wMode, iMode);
+  End;
+End;
+
 Procedure SetPixel(Const Image: TLazIntfImage; x, y: Single; c: TFPColor);
 Var
   xi, yi: integer;
 Begin
-  xi := trunc(x);
-  yi := trunc(y);
+  xi := floor(x);
+  yi := floor(y);
   If (xi >= 0) And (yi >= 0) And (xi < image.Width) And (yi < Image.Height) Then Begin
     Image.Colors[xi, yi] := c;
   End;
@@ -1151,7 +1171,7 @@ Begin
       curcolor.red := b Shl 8;
       curcolor.green := curcolor.red;
       curcolor.blue := curcolor.red;
-      curcolor.alpha := 0;
+      curcolor.alpha := 255 Shl 8;
       TempIntfImg.Colors[i, j] := curcolor;
     End;
   TempIntfImg.CreateBitmaps(ImgHandle, ImgMaskHandle, false);
@@ -1218,28 +1238,22 @@ Begin
     osy := (DestBM.Height * 2) / max(1, Bitmap.Height);
     For i := 0 To round(Bitmap.Width * osx) - 1 Do Begin
       For j := 0 To round(Bitmap.Height * osy) - 1 Do Begin
-        (*
-         * Unter Windows sind die Pixel Links oben Angeschlagen,
-         * Damit das aber "Gut" aus sieht, muss ein Pixel mittig Zentriert sein.
-         *)
-        v := Transform(i / osx, j / osy);
-        v := v - mi - v2(0.5, 0.5); // Die Pixelmitte von Links Oben nach Mitte verschieben
-        SetPixel(Dest_intf, v.x, v.y, GetPixel(Source_intf, i / osx, j / osy, wMode, iMode));
+        v := Transform((i + 0.5) / osx, (j + 0.5) / osy) - mi;
+        SetPixel(Dest_intf, v.x, v.y, GetPixelCentered(Source_intf, (i + 0.5) / osx, (j + 0.5) / osy, wMode, iMode));
       End;
     End;
   End
   Else Begin
     // Ist die Matrix Invertierbar kann über die Zielbild Koordinaten Iteriert werden
     // => kein Oversampling notwendig ;)
-    For i := trunc(mi.x) To ceil(ma.x) Do Begin
-      For j := trunc(mi.y) To ceil(ma.y) Do Begin
+    For i := 0 To DestBM.Width - 1 Do Begin
+      For j := 0 To DestBM.Height - 1 Do Begin
         (*
          * Unter Windows sind die Pixel Links oben Angeschlagen,
          * Damit das aber "Gut" aus sieht, muss ein Pixel mittig Zentriert sein.
          *)
-        v := iTransform(i, j);
-        v := v - v2(0.5, 0.5); // Die Pixelmitte von Links Oben nach Mitte verschieben
-        SetPixel(Dest_intf, i - mi.x, j - mi.y, GetPixel(Source_intf, v.x, v.y, wmode, iMode));
+        v := iTransform(mi.x + i + 0.5, mi.y + j + 0.5);
+        SetPixel(Dest_intf, i, j, GetPixelCentered(Source_intf, v.x, v.y, wmode, iMode));
       End;
     End;
   End;
@@ -1253,6 +1267,12 @@ End;
 
 Function MulImage(Const B1: TBitmap; Const B2: TBitmap; InvertB2: Boolean
   ): TBitmap;
+
+  Function Mul(a, b: Word): Word; // 255 * 255 muss wieder 255 ergeben
+  Begin
+    result := (((a Shr 8) * (b Shr 8) + 127) Div 255) Shl 8;
+  End;
+
 Var
   lb1, lb2, lb3: TLazIntfImage;
   i, j: Integer;
@@ -1277,17 +1297,14 @@ Begin
       c1 := lb1.Colors[i, j];
       c2 := lb2.Colors[i, j];
       If InvertB2 Then Begin
-        c3.Red := (c1.Red Shr 8) * (255 - (c2.Red Shr 8));
-        c3.Green := (c1.Green Shr 8) * (255 - (c2.Green Shr 8));
-        c3.Blue := (c1.Blue Shr 8) * (255 - (c2.Blue Shr 8));
-        c3.Alpha := (c1.Alpha Shr 8) * (255 - (c2.Alpha Shr 8));
-      End
-      Else Begin
-        c3.Red := (c1.Red Shr 8) * (c2.Red Shr 8);
-        c3.Green := (c1.Green Shr 8) * (c2.Green Shr 8);
-        c3.Blue := (c1.Blue Shr 8) * (c2.Blue Shr 8);
-        c3.Alpha := (c1.Alpha Shr 8) * (c2.Alpha Shr 8);
+        c2.Red := $FFFF - c2.Red;
+        c2.Green := $FFFF - c2.Green;
+        c2.Blue := $FFFF - c2.Blue;
       End;
+      c3.Red := Mul(c1.Red, c2.Red);
+      c3.Green := Mul(c1.Green, c2.Green);
+      c3.Blue := Mul(c1.Blue, c2.Blue);
+      c3.Alpha := Mul(c1.Alpha, c2.Alpha);
       lb3.Colors[i, j] := c3;
     End;
   End;
@@ -1480,8 +1497,9 @@ Begin
   // Eigentliche Transformation
   For j := 0 To (in_h * OverSampling) - 1 Do
     For i := 0 To (in_w * OverSampling) - 1 Do Begin
-      i_ := i / oversampling;
-      j_ := j / oversampling;
+      // Mitte des (Sub)Pixels
+      i_ := (i + 0.5) / oversampling;
+      j_ := (j + 0.5) / oversampling;
       // In Dimensionslos Umrechnen
       OldCoord := Coord_To_DimensionLess(V2(i_, j_));
       // Transformieren
@@ -1489,7 +1507,7 @@ Begin
       // Zurückrechnen in BildKoordinaten
       NewCoord := DimensionLess_To_Coord(NewCoord);
       (* Wir Interpolieren der Wert an der Koordinate *)
-      SetPixel(Out_IntfImg, NewCoord.x, NewCoord.y, GetPixel(in_IntfImg, i_, j_, wmode, imode));
+      SetPixel(Out_IntfImg, NewCoord.x, NewCoord.y, GetPixelCentered(in_IntfImg, i_, j_, wmode, imode));
     End;
   // Free + Ausgabe
   Out_IntfImg.CreateBitmaps(Out_ImgHandle, Out_ImgMaskHandle, false);
@@ -1646,7 +1664,10 @@ Begin
   TempIntfImg := TLazIntfImage.Create(0, 0);
   TempIntfImg.LoadFromBitmap(Bitmap.Handle, Bitmap.MaskHandle);
   SourceCol := TempIntfImg.Colors[StartX, StartY];
-  DestCol := ColorToFPColor(DestColor);
+  // Das Bild speichert je nach Format nicht alle 16-Bit, verglichen werden muss mit dem was tatsächlich drin steht
+  TempIntfImg.Colors[StartX, StartY] := ColorToFPColor(DestColor);
+  DestCol := TempIntfImg.Colors[StartX, StartY];
+  TempIntfImg.Colors[StartX, StartY] := SourceCol;
   If SourceCol = DestCol Then Begin // Das würde Endlos Rekursionen geben !
     TempIntfImg.free;
     exit;
@@ -1879,10 +1900,10 @@ Begin
   // So nun wird von Source_intf gelesen und in Dest_intf geschrieben
   // Das Ganze geschieht in der Granularität von Dest_intf und mit dem gewählten Interpolationsmode
   For i := 0 To w - 1 Do Begin
-    u := i / (w - 1); // U - Wert bleibt für alle j Gleich
+    u := (i + 0.5) / w; // U - Wert bleibt für alle j Gleich, abgetastet wird die Pixelmitte
     For j := 0 To h - 1 Do Begin
-      v := j / (h - 1); // V - Wert
-      Dest_intf.Colors[i, j] := GetPixel(Source_intf, u * Source.width, v * Source.Height, wmClamp, Mode);
+      v := (j + 0.5) / h; // V - Wert
+      Dest_intf.Colors[i, j] := GetPixelCentered(Source_intf, u * Source.width, v * Source.Height, wmClamp, Mode);
     End;
   End;
   // Zurückschreiben, und ohne Stretch in Dest Zeichnen
@@ -1929,10 +1950,10 @@ Begin
   // So nun wird von Source_intf gelesen und in Dest_intf geschrieben
   // Das Ganze geschieht in der Granularität von Dest_intf und mit dem gewählten Interpolationsmode
   For i := 0 To w - 1 Do Begin
-    u := i / (w - 1); // U - Wert bleibt für alle j Gleich
+    u := (i + 0.5) / w; // U - Wert bleibt für alle j Gleich, abgetastet wird die Pixelmitte
     For j := 0 To h - 1 Do Begin
-      v := j / (h - 1); // V - Wert
-      Dest_intf.Colors[i, j] := GetPixel(Source_intf, u * Source.width, v * Source.Height, wmClamp, Mode);
+      v := (j + 0.5) / h; // V - Wert
+      Dest_intf.Colors[i, j] := GetPixelCentered(Source_intf, u * Source.width, v * Source.Height, wmClamp, Mode);
     End;
   End;
   // Zurückschreiben, und ohne Stretch in Dest Zeichnen

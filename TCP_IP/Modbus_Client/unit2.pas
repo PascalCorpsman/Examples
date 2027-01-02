@@ -100,19 +100,21 @@ End;
 Procedure TForm2.StringGrid1SetEditText(Sender: TObject; ACol, ARow: Integer;
   Const Value: String);
 Var
-  val, i: integer;
+  val, i, reg: integer;
 Begin
+  reg := strtointdef(edit1.text, 0) + arow - 1;
+  If (reg < Low(Registers)) Or (reg > High(Registers)) Then exit;
   Case acol Of
     1: Begin // Edit als Hex Zahl
         val := hextointdef(value, 0);
         val := val And $FFFF;
-        Registers[strtointdef(edit1.text, 0) + arow - 1] := val;
+        Registers[reg] := val;
       End;
     2: Begin // Edit als dezimal Zahl
         val := StrToIntDef(value, 0);
         If val < 0 Then val := 65536 + val;
         val := val And $FFFF;
-        Registers[strtointdef(edit1.text, 0) + arow - 1] := val;
+        Registers[reg] := val;
       End;
     3: Begin // Edit als Char
         // Das ist noch nicht Optimal, aber geht schon mal rudimentär
@@ -121,7 +123,7 @@ Begin
           val := val * 256;
           val := val + ord(Value[i]);
         End;
-        Registers[strtointdef(edit1.text, 0) + arow - 1] := val;
+        Registers[reg] := val;
       End;
   End;
   Button2Click(Nil);
@@ -151,8 +153,8 @@ Begin
   firstReg := StrToIntDef(Edit1.Text, 0);
   Count := StrToIntDef(Edit2.Text, 10);
   If (count <= 0) Or (firstReg < 0) Or (firstReg > 65535) Then exit;
-  If firstReg + Count > 65535 Then Begin
-    count := 65535 - firstReg;
+  If firstReg + Count > 65536 Then Begin
+    count := 65536 - firstReg;
   End;
   StringGrid1.RowCount := count + 1;
   For j := firstReg To firstReg + Count - 1 Do Begin

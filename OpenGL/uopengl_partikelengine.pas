@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uopengl_partikelengine                                          14.02.2013 *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -25,6 +25,13 @@
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Added TExtendedPartikelEngine                         *)
+(*               0.03 - FIX: AV / lost particles, the list is now locked      *)
+(*                      FIX: Free did not stop the thread                     *)
+(*                      FIX: Step did not simulate the full time              *)
+(*                      FIX: Start after Stop of the extended engine          *)
+(*                      FIX: invalid formulas, "0.5" if separator is ","      *)
+(*                      FIX: endless loop if Emitrate = 0                     *)
+(*                      FIX: a-b+c was calculated as a-(b+c)                  *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uopengl_partikelengine;
@@ -54,6 +61,7 @@ Uses classes,
   sysutils,
   lclintf,
 {$IFDEF USE_EXTENDED_PARTICLE_ENGINE}
+  math,
   ugenmathcalc,
   utokenizer,
 {$ENDIF}
@@ -94,8 +102,10 @@ Type
     FForceAndLiveCallback: TForceAndLiveCallback; // Wird nach dem Reinrechnen der Gravity Aufgerufen,  Livetime <= 0 Bringt Partikel Um
     FEmissionTime: Dword;
     up, right: TVector3;
+    fCS: TRTLCriticalSection; // Schützt die Liste, der Thread und die Anwendung greifen beide darauf zu
     Function FGetParticleCount: Integer;
     Procedure FStep(dt: Double);
+    Procedure StopThread;
     Procedure OnExecute; virtual;
     Procedure EnterBillBoardMode;
     Procedure LeaveBillBoardMode;
@@ -103,7 +113,7 @@ Type
   public
     Gravity: Tvector3;
     PointSize: integer;
-    Property ForceAndLiveCallback: TForceAndLiveCallback read FForceAndLiveCallback write FForceAndLiveCallback;
+    Property ForceAndLiveCallback: TForceAndLiveCallback read FForceAndLiveCallback write FForceAndLiveCallback; // Wird aus dem Thread aufgerufen, darf kein Synchronize benutzen
     Property Mode: SimulationMode read Fmode;
     Property Count: Integer read FGetParticleCount;
     Constructor Create;
@@ -143,6 +153,7 @@ Type
     Function fgetlifetime(): integer;
     Procedure ForceAndLifeCallback_(Var Partikel: TPartikel; dt: Double);
     Procedure CreateParticle();
+    Procedure SetFormula(Var Formula: PCalcTree; Const Value: String);
   public
     Emitrate: integer; // Alle x ms soll eine neue Welle Emitiert werden
     ParticlesPerEmit: integer; // Die Anzahl an Partikel Pro Emitierung
@@ -258,7 +269,11 @@ Var
   res: ^single;
 Begin
   new(res);
-  res^ := strtofloat(value);
+  // In einer Formel ist "." immer erlaubt, egal was im System eingestellt ist
+  If Not TryStrToFloat(StringReplace(Value, '.', DefaultFormatSettings.DecimalSeparator, []), res^) Then Begin
+    dispose(res);
+    Raise EConvertError.Create('Error "' + Value + '" is not a valid number.');
+  End;
   result := res;
 End;
 
@@ -333,56 +348,42 @@ Begin
   AddPartikel(p); // Rein mit dem Partikel *g*
 End;
 
-Procedure TExtendedPartikelEngine.SetDirectionFormula(x, y, z: String);
+Procedure TExtendedPartikelEngine.SetFormula(Var Formula: PCalcTree;
+  Const Value: String);
 Var
   tl: TTokenarray;
-  mode_: SimulationMode;
+  NewFormula: PCalcTree;
 Begin
-  mode_ := FMode;
-  fmode := smStop;
-  If mode_ <> smStop Then
-    sleep(20); // Warten so dass der Thread anhalten kann, ob das so auch richtig ist ??
-  If assigned(FFormulaX) Then fCalculater.FreeCalcTree(FFormulaX);
-  If assigned(FFormulay) Then fCalculater.FreeCalcTree(FFormulay);
-  If assigned(FFormulaz) Then fCalculater.FreeCalcTree(FFormulaz);
-  tl := fTokenizer.Scan(x);
-  FFormulaX := fCalculater.Parse(tl, FVars);
-  setlength(tl, 0);
-  tl := fTokenizer.Scan(y);
-  FFormulay := fCalculater.Parse(tl, FVars);
-  setlength(tl, 0);
-  tl := fTokenizer.Scan(z);
-  FFormulaz := fCalculater.Parse(tl, FVars);
-  setlength(tl, 0);
-  fmode := mode_;
+  tl := fTokenizer.Scan(Value);
+  NewFormula := fCalculater.Parse(tl, FVars);
+  If Not assigned(NewFormula) Then Raise Exception.Create('Error invalid formula: "' + Value + '"');
+  If assigned(Formula) Then fCalculater.FreeCalcTree(Formula);
+  Formula := NewFormula;
+End;
+
+Procedure TExtendedPartikelEngine.SetDirectionFormula(x, y, z: String);
+Begin
+  EnterCriticalSection(fCS);
+  Try
+    SetFormula(FFormulaX, x);
+    SetFormula(FFormulaY, y);
+    SetFormula(FFormulaZ, z);
+  Finally
+    LeaveCriticalSection(fCS);
+  End;
 End;
 
 Procedure TExtendedPartikelEngine.SetColorFormula(r, g, b, w: String);
-Var
-  tl: TTokenarray;
-  mode_: SimulationMode;
 Begin
-  mode_ := FMode;
-  fmode := smStop;
-  If mode_ <> smStop Then
-    sleep(20); // Warten so dass der Thread anhalten kann, ob das so auch richtig ist ??
-  If assigned(FFormular) Then fCalculater.FreeCalcTree(FFormular);
-  If assigned(FFormulag) Then fCalculater.FreeCalcTree(FFormulag);
-  If assigned(FFormulab) Then fCalculater.FreeCalcTree(FFormulab);
-  If assigned(FFormulaw) Then fCalculater.FreeCalcTree(FFormulaw);
-  tl := fTokenizer.Scan(r);
-  FFormular := fCalculater.Parse(tl, FVars);
-  setlength(tl, 0);
-  tl := fTokenizer.Scan(g);
-  FFormulag := fCalculater.Parse(tl, FVars);
-  setlength(tl, 0);
-  tl := fTokenizer.Scan(b);
-  FFormulab := fCalculater.Parse(tl, FVars);
-  setlength(tl, 0);
-  tl := fTokenizer.Scan(w);
-  FFormulaw := fCalculater.Parse(tl, FVars);
-  setlength(tl, 0);
-  fmode := mode_;
+  EnterCriticalSection(fCS);
+  Try
+    SetFormula(FFormulaR, r);
+    SetFormula(FFormulaG, g);
+    SetFormula(FFormulaB, b);
+    SetFormula(FFormulaW, w);
+  Finally
+    LeaveCriticalSection(fCS);
+  End;
 End;
 
 Constructor TExtendedPartikelEngine.create;
@@ -407,8 +408,8 @@ Begin
   fCalculater.AddUnOP('cos', @cos_);
   fCalculater.AddBinOP('/', @div_);
   fCalculater.AddBinOP('*', @mul_);
+  fCalculater.AddBinOP('-', @sub_); // Muss vor + stehen, sonst wird a-b+c als a-(b+c) gerechnet
   fCalculater.AddBinOP('+', @add_);
-  fCalculater.AddBinOP('-', @sub_);
   setlength(FVars, 3);
   FVars[0].Callback := true;
   FVars[0].Value := @rnd;
@@ -432,6 +433,7 @@ End;
 
 Destructor TExtendedPartikelEngine.destroy;
 Begin
+  StopThread; // Der Thread benutzt die Formeln
   fCalculater.FreeCalcTree(FFormulaX);
   fCalculater.FreeCalcTree(FFormulaY);
   fCalculater.FreeCalcTree(FFormulaZ);
@@ -447,11 +449,19 @@ End;
 
 Procedure TExtendedPartikelEngine.Start;
 Begin
-  If FMode = smStop Then Begin // wenn dat ding schon läuft brauchts nich noch mal gestartet werden.
-    CreateParticle(); // Da der Start nur Geht wenn es Mindestens einen Partikel Gibt muss dieser auch Erzeugt werden !
-    fTimeStamp := GetTickCount64;
-    FEmissionTime := 0;
-    Inherited start;
+  EnterCriticalSection(fCS);
+  Try
+    If (FMode = smStop) Or (FMode = smStopEmit) Then Begin // wenn dat ding schon läuft brauchts nich noch mal gestartet werden.
+      CreateParticle(); // Da der Start nur Geht wenn es Mindestens einen Partikel Gibt muss dieser auch Erzeugt werden !
+      fTimeStamp := GetTickCount64;
+      FEmissionTime := 0;
+      If FMode = smStopEmit Then
+        FMode := smContinual // Die Partikel bewegen sich noch
+      Else
+        Inherited start;
+    End;
+  Finally
+    LeaveCriticalSection(fCS);
   End;
 End;
 
@@ -468,23 +478,29 @@ End;
 
 Procedure TExtendedPartikelEngine.Execute;
 Var
-  i: Integer;
+  i, Rate: Integer;
 Begin
   While Not Terminated Do Begin
-    (* Hier die Logik zum Emitieren *)
-    If (fmode = smContinual) Then Begin // Achtung, wenn gar nichts emmitiert wird, liegt das daran, dass Zwischenzeitlich kein einziges Partikel mehr lebt.
-      FEmissionTime := FEmissionTime + (GetTickCount64 - fTimeStamp);
-      fTimeStamp := GetTickCount64;
-      While FEmissionTime > Emitrate Do Begin
-        For i := 0 To ParticlesPerEmit - 1 Do Begin
-          CreateParticle();
+    EnterCriticalSection(fCS);
+    Try
+      (* Hier die Logik zum Emitieren *)
+      If (fmode = smContinual) Then Begin // Achtung, wenn gar nichts emmitiert wird, liegt das daran, dass Zwischenzeitlich kein einziges Partikel mehr lebt.
+        FEmissionTime := FEmissionTime + (GetTickCount64 - fTimeStamp);
+        fTimeStamp := GetTickCount64;
+        Rate := max(1, Emitrate);
+        While FEmissionTime > Rate Do Begin
+          For i := 0 To ParticlesPerEmit - 1 Do Begin
+            CreateParticle();
+          End;
+          FEmissionTime := FEmissionTime - Rate;
         End;
-        FEmissionTime := FEmissionTime - Emitrate;
+      End
+      Else Begin
+        // Wenn wir nicht im Continual Mode sind und es keine Partikel mehr gibt
+        If (Count = 0) Then Inherited stop; // Anhalten
       End;
-    End
-    Else Begin
-      // Wenn wir nicht im Continual Mode sind und es keine Partikel mehr gibt
-      If (Count = 0) Then Inherited stop; // Anhalten
+    Finally
+      LeaveCriticalSection(fCS);
     End;
     // Bewegen der Partikel
     OnExecute;
@@ -502,6 +518,7 @@ Begin
 {$ELSE}
   Inherited create(false);
 {$ENDIF}
+  InitCriticalSection(fCS);
   cnt := 0;
   Erstes := Nil;
   Letztes := Nil;
@@ -514,14 +531,20 @@ Begin
 End;
 
 Destructor TOpenGLPartikelengine.destroy;
-Var
-  p1, p2: PPartikelList;
 Begin
-  p1 := erstes;
-  While p1 <> Nil Do Begin
-    p2 := p1;
-    p1 := p1^.Next;
-    dispose(p2);
+  StopThread;
+  Clear;
+  DoneCriticalSection(fCS);
+  Inherited destroy;
+End;
+
+Procedure TOpenGLPartikelengine.StopThread;
+Begin
+  // Nach Terminate gibt sich der Thread selbst frei, bei Free muss erst auf ihn gewartet werden
+  If (Not Finished) And (GetCurrentThreadId <> ThreadID) Then Begin
+    FreeOnTerminate := False;
+    Terminate;
+    WaitFor;
   End;
 End;
 
@@ -529,20 +552,17 @@ Procedure TOpenGLPartikelengine.AddPartikel(Const Value: TPartikel);
 Var
   p: PPartikelList;
 Begin
-  If erstes = Nil Then Begin
-    new(erstes);
-    Letztes := erstes;
-    erstes^.item := value;
-    erstes^.Next := Nil;
-  End
-  Else Begin
-    new(p);
-    p^.item := value;
-    p^.next := Nil;
+  new(p);
+  p^.item := value;
+  p^.next := Nil;
+  EnterCriticalSection(fCS);
+  If erstes = Nil Then
+    erstes := p
+  Else
     letztes^.next := p;
-    letztes := letztes^.next;
-  End;
+  letztes := p;
   inc(cnt);
+  LeaveCriticalSection(fCS);
 End;
 
 Procedure TOpenGLPartikelengine.Execute;
@@ -582,6 +602,7 @@ Begin
   If depthwritable <> 0 Then
     glDepthMask(FALSE);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+  EnterCriticalSection(fCS);
   p := Erstes;
   If assigned(Erstes) Then Begin // Wenn das 1. eine Textur hat, dann haben es alle !!
     If Erstes^.Item.tex <> 0 Then Begin
@@ -611,6 +632,7 @@ Begin
       glend;
     End;
   End;
+  LeaveCriticalSection(fCS);
   If depthwritable <> 0 Then
     glDepthMask(TRUE);
   If Not blending Then
@@ -632,44 +654,49 @@ Var
 Begin
   dtt := dt;
   dt := dt / 1000;
-  p := Erstes;
-  v := Erstes;
-  While p <> Nil Do Begin
-    // Die Erdbeschleunigung die sich auf Speed auswirkt
-    // Speed( t + dt ) := dt /2 * Gravity + Speed( t )
-    p^.Item.Speed := addv3(ScaleV3(dt {/ 2}, Gravity), p^.Item.Speed);
-    // Pos( t + dt ) := dt * speed( t + dt ) + Pos( t )
-    p^.Item.Position := addv3(p^.Item.Position, ScaleV3(dt, p^.Item.Speed));
-    p^.Item.Livetime := p^.Item.Livetime - dtt;
-    p^.Item.Age := p^.Item.Age + dtt;
-    // Falls da noch mehr wie nur Gravity Rein soll, dann kann über diese Callback noch Nachträglich darauf einfluss genommen werden.
-    If (p^.item.Livetime > 0) And assigned(ForceAndLiveCallback) Then
-      ForceAndLiveCallback(p^.item, dt);
-    // Ist die Livetime vorbei dann stirbt der Partikel
-    If (p^.Item.Livetime <= 0) Then Begin
-      If p = Erstes Then Begin
-        t := erstes;
-        erstes := erstes^.next;
-        dispose(t);
-        p := erstes;
+  EnterCriticalSection(fCS);
+  Try
+    p := Erstes;
+    v := Erstes;
+    While p <> Nil Do Begin
+      // Die Erdbeschleunigung die sich auf Speed auswirkt
+      // Speed( t + dt ) := dt /2 * Gravity + Speed( t )
+      p^.Item.Speed := addv3(ScaleV3(dt {/ 2}, Gravity), p^.Item.Speed);
+      // Pos( t + dt ) := dt * speed( t + dt ) + Pos( t )
+      p^.Item.Position := addv3(p^.Item.Position, ScaleV3(dt, p^.Item.Speed));
+      p^.Item.Livetime := p^.Item.Livetime - dtt;
+      p^.Item.Age := p^.Item.Age + dtt;
+      // Falls da noch mehr wie nur Gravity Rein soll, dann kann über diese Callback noch Nachträglich darauf einfluss genommen werden.
+      If (p^.item.Livetime > 0) And assigned(ForceAndLiveCallback) Then
+        ForceAndLiveCallback(p^.item, dt);
+      // Ist die Livetime vorbei dann stirbt der Partikel
+      If (p^.Item.Livetime <= 0) Then Begin
+        If p = Erstes Then Begin
+          t := erstes;
+          erstes := erstes^.next;
+          dispose(t);
+          p := erstes;
+        End
+        Else Begin
+          t := p;
+          v^.Next := p^.next;
+          If p = Letztes Then Begin
+            Letztes := v;
+            v^.next := Nil;
+          End;
+          p := p^.next;
+          dispose(t);
+        End;
+        dec(cnt);
+        If erstes = Nil Then FMode := smStop;
       End
       Else Begin
-        t := p;
-        v^.Next := p^.next;
-        If p = Letztes Then Begin
-          Letztes := v;
-          v^.next := Nil;
-        End;
+        v := p;
         p := p^.next;
-        dispose(t);
       End;
-      dec(cnt);
-      If erstes = Nil Then FMode := smStop;
-    End
-    Else Begin
-      v := p;
-      p := p^.next;
     End;
+  Finally
+    LeaveCriticalSection(fCS);
   End;
 End;
 
@@ -689,12 +716,14 @@ Begin
         t := GetTickCount64;
         tmp := ((t - FLastTimeStep));
         FLastTimeStep := t;
-        fdt := fdt - tmp;
-        If fdt >= 0 Then Begin
+        If fdt > tmp Then Begin
+          fdt := fdt - tmp;
           Fstep(tmp);
         End
-        Else
+        Else Begin
+          Fstep(fdt); // Der Rest
           FMode := smStop;
+        End;
         sleep(1);
       End;
     smStopEmit,
@@ -755,10 +784,12 @@ End;
 
 Procedure TOpenGLPartikelengine.Start;
 Begin
+  EnterCriticalSection(fCS);
   If (Fmode = smstop) And assigned(erstes) Then Begin
     FLastTimeStep := Gettickcount64;
     fmode := smContinual;
   End;
+  LeaveCriticalSection(fCS);
 End;
 
 Procedure TOpenGLPartikelengine.Stop;
@@ -770,6 +801,7 @@ Procedure TOpenGLPartikelengine.Clear;
 Var
   p1, p2: PPartikelList;
 Begin
+  EnterCriticalSection(fCS);
   FMode := smStop;
   p1 := erstes;
   While p1 <> Nil Do Begin
@@ -780,15 +812,18 @@ Begin
   erstes := Nil;
   Letztes := Nil;
   cnt := 0;
+  LeaveCriticalSection(fCS);
 End;
 
 Procedure TOpenGLPartikelengine.Step(dt: Double);
 Begin
+  EnterCriticalSection(fCS);
   If (Fmode = smstop) And assigned(erstes) Then Begin
     FLastTimeStep := Gettickcount64;
     fdt := dt;
     fmode := smStep;
   End;
+  LeaveCriticalSection(fCS);
 End;
 
 Function TOpenGLPartikelengine.FGetParticleCount: Integer;

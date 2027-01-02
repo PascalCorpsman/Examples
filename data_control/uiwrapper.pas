@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* UIWrapper                                                       23.04.2014 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.06                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -28,6 +28,8 @@
 (*               0.03 - Einfügen WriteBytes                                   *)
 (*               0.04 - Einfügen Flush                                        *)
 (*               0.05 - Forwarding der Stopbit konstanten                     *)
+(*               0.06 - FIX: TTCPInput.WriteBytes sent a wrong number of      *)
+(*                      bytes if data was not a dynamic array                 *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uiwrapper;
@@ -183,8 +185,16 @@ Begin
 End;
 
 Procedure TTCPInput.WriteBytes(Const data: Array Of Byte);
+Var
+  i: integer;
+  dat: TBytes;
 Begin
-  FTCP.WriteByteArr(TBytes(@data[0]));
+  // A open array is not always a dynamic array, so the cast TBytes(@data[0]) has a wrong length
+  dat := Nil;
+  setlength(dat, length(data));
+  For i := 0 To high(data) Do
+    dat[i] := data[i];
+  FTCP.WriteByteArr(dat);
 End;
 
 Procedure TTCPInput.Flush;

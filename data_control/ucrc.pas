@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ucrc.pas                                                        ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.04                                                         *)
+(* Version     : 0.05                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -30,11 +30,13 @@
 (*               0.02 - Added CalcCRC32                                       *)
 (*               0.03 - Added CalculateCRClen                                 *)
 (*               0.04 - Fixed CRC-Calculation for Order = 32                  *)
+(*               0.05 - Fixed Order = 32 if compiled with range checks        *)
 (*                                                                            *)
 (******************************************************************************)
 Unit ucrc;
 
 {$MODE objfpc}{$H+}
+{$R-}{$Q-} // Bei Order = 32 wird das Vorzeichenbit der int32 mit benutzt
 
 Interface
 

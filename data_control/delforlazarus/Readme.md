@@ -17,9 +17,6 @@ Open the delforlazarus.lpk via the IDE and hit the install option (when requeste
 
 After installation, you can "format" the current opened file, by pressing STRG + D.
 
-Known Bug:
-- if a line of code holds more then 1024 chars, the formater crashes.
-
 ! Attention !
 The sourcecode of this component is not 100% written by me, the original inventor was:
 

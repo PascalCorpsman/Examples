@@ -5,7 +5,8 @@ Unit TestCase1;
 Interface
 
 Uses
-  Classes, SysUtils, fpcunit, testutils, testregistry, ugraphics, Graphics, IntfGraphics;
+  Classes, SysUtils, fpcunit, testutils, testregistry, ugraphics, Graphics, IntfGraphics,
+  uvectormath;
 
 Type
 
@@ -32,6 +33,14 @@ Type
     Procedure UpDown;
     Procedure LeftRight;
     Procedure Flip_Rotate;
+    Procedure RotateDegrees_0;
+    Procedure RotateDegrees_90;
+    Procedure Stretchdraw_1_to_1;
+    Procedure Stretchdraw_to_1_Pixel;
+    Procedure Aberration_Off;
+    Procedure MulImage_White;
+    Procedure FloodFill_Same_Color;
+    Procedure Colors_are_opaque;
   End;
 
 Implementation
@@ -128,6 +137,89 @@ Begin
   LeftToRight(Lena1);
   Rotate180Degrees(Lena2);
   CheckLenaEqual();
+End;
+
+Procedure TTestCase1.RotateDegrees_0;
+Var
+  m: TInterpolationMode;
+Begin
+  For m In TInterpolationMode Do Begin
+    RotateDegrees(Lena1, 0, m);
+    CheckLenaEqual();
+  End;
+End;
+
+Procedure TTestCase1.RotateDegrees_90;
+Var
+  m: TInterpolationMode;
+Begin
+  // Positive angle = counter clockwise
+  For m In TInterpolationMode Do Begin
+    RotateDegrees(Lena1, 90, m);
+    RotateCounterClockWise90Degrees(Lena2);
+    CheckLenaEqual();
+  End;
+End;
+
+Procedure TTestCase1.Stretchdraw_1_to_1;
+Var
+  m: TInterpolationMode;
+Begin
+  For m In TInterpolationMode Do Begin
+    Lena1.Canvas.FillRect(0, 0, Lena1.Width, Lena1.Height);
+    Stretchdraw(Lena1, Rect(0, 0, Lena1.Width, Lena1.Height), Lena2, m);
+    CheckLenaEqual();
+  End;
+End;
+
+Procedure TTestCase1.Stretchdraw_to_1_Pixel;
+Begin
+  // Width or height = 1 -> no exception
+  Stretchdraw(Lena1, Rect(0, 0, 1, 1), Lena2);
+  Stretchdraw(Lena1, Rect(0, 0, 1, 10), Lena2);
+  Stretchdraw(Lena1, Rect(0, 0, 10, 1), Lena2);
+End;
+
+Procedure TTestCase1.Aberration_Off;
+Var
+  o: Integer;
+Begin
+  // Strength 0 -> image does not change
+  For o := 0 To 2 Do Begin
+    Aberration(Lena1, V2(Lena1.Width / 2, Lena1.Height / 2), 0, 0, o);
+    CheckLenaEqual();
+  End;
+End;
+
+Procedure TTestCase1.MulImage_White;
+Var
+  White: TBitmap;
+Begin
+  White := TBitmap.Create;
+  White.Width := Lena1.Width;
+  White.Height := Lena1.Height;
+  White.Canvas.Brush.Color := clWhite;
+  White.Canvas.FillRect(0, 0, White.Width, White.Height);
+  Lena1.Free;
+  Lena1 := MulImage(Lena2, White);
+  White.Free;
+  CheckLenaEqual();
+End;
+
+Procedure TTestCase1.FloodFill_Same_Color;
+Begin
+  // Fill with the color that is already there -> must terminate
+  Lena1.Canvas.Brush.Color := $00808080;
+  Lena1.Canvas.FillRect(0, 0, Lena1.Width, Lena1.Height);
+  Lena2.Assign(Lena1);
+  FloodFill(Lena1, 0, 0, $00808080);
+  CheckLenaEqual();
+End;
+
+Procedure TTestCase1.Colors_are_opaque;
+Begin
+  AssertEquals('ColorToFPColor', 255, ColorToFPColor(clRed).Alpha Shr 8);
+  AssertEquals('HSLToFPColor', 255, HSLToFPColor(FPColorToHSL(ColorToFPColor(clRed))).Alpha Shr 8);
 End;
 
 Procedure TTestCase1.CheckLenaEqual;

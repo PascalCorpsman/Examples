@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uncommenter.pas                                                 ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.03                                                         *)
+(* Version     : 0.04                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -27,6 +27,13 @@
 (*                      inserted Compilerswitches, to do that.                *)
 (*               0.03 - Erste Version für StringLiterale (default,            *)
 (*                      deaktiviert)                                          *)
+(*               0.04 - FIX: short texts have been doubled, linebreak         *)
+(*                      after a single char was removed                       *)
+(*                      FIX: string detection for tokens in front of          *)
+(*                      or directly behind the string literal                 *)
+(*                      FIX: linewise comments end at #10, too                *)
+(*                      FIX: big texts have been very slow                    *)
+(*                      ADD: StringEscape                                     *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -56,8 +63,10 @@ Type
     FCaseSensitive: Boolean; // Case sensitiv ?
     FDellEmptyLines: Boolean; // Löschen von Komplett Leeren Zeilen ?
     FStringLiteral: Char; // Wenn <> #0, dann ignoriert der Uncommenter alles innerhalb von 2 FStringLiteral's
+    FStringEscape: Char; // Wenn <> #0, dann beendet ein FStringLiteral hinter diesem Zeichen den String nicht (z.B. \" in JSON)
   public
     Property StringLiteral: Char read FStringLiteral write FStringLiteral;
+    Property StringEscape: Char read FStringEscape write FStringEscape; // default #0 = deaktiviert
     Property DellEmptyLines: boolean read FDellEmptyLines write FDellEmptyLines;
     Property CaseSensitive: Boolean read FCaseSensitive write FCaseSensitive;
     Property NumberLines: boolean read FNumberLines write FNumberLines;
@@ -84,6 +93,7 @@ Begin
   FSonderCharLine := '~';
   FCaseSensitive := false;
   FStringLiteral := #0;
+  FStringEscape := #0;
 End;
 
 
@@ -125,12 +135,14 @@ Var
   aLineNumber: integer; // Speichern der Aktuellen Zeilen Nummer des Quell Textes
   i: integer; // Schleifen Zählvariable
   i2: integer; // Schleifen Zählvariable
+  aPos: integer; // Nächstes noch nicht gelesenes Zeichen in Value
   inCase: integer; // Merken in welchem Token wir uns gerade befinden -1 = Kein Token
   ueber: Integer; // Anzahl der Zeichen die "Überlesen" werden können
   fall: Boolean; // = True wenn gerade ein Token geschlossen wurde.
   lnm: boolean; // In Ganz Perversen Einstellungen wird die Letzte Zeile nicht beschriftet, dieser Bool behebt das
   b: Boolean; // Schmiermerker
   InString: Boolean; // Wenn True, dann sind wir in einem String -> Alle Regeln sind Deaktiviert
+  Escaped: Boolean; // Wenn True, dann steht vor dem Aktuellen Zeichen ein FStringEscape
 Begin
   If FStringLiteral <> #0 Then Begin
     For i := 0 To high(Frules) Do Begin
@@ -148,6 +160,7 @@ Begin
   End
   Else Begin
     InString := false;
+    Escaped := false;
     // Der Text mus auf alle Fälle mit einem CR+ RT aufhören sonst ist die Zeilennumerierung nicht immer Richtig, eines zu viel schadet dabei zum Glück nicht ;)
     Value := Value + LineEnding;
     // Fals noch keine Regeln erzeugt wurden mus hier Fscanlength initialisiert werden.
@@ -158,23 +171,9 @@ Begin
     aLineNumber := -1; // Initialisieren
     lnm := False;
     ueber := 0;
-    // Die ersten Paar Zeichen können auf einen Schlag eingelesen werden.
-    If (Length(Value) > Fscanlength) Then Begin
-      akt := copy(value, 1, Fscanlength - 1);
-      delete(value, 1, Fscanlength - 1);
-    End
-    Else Begin
-      akt := value;
-    End;
-    // Stringregel im bereits geparsten berücksichtigen
-    If FStringLiteral <> #0 Then Begin
-      For i := 1 To length(akt) Do Begin
-        If akt[i] = FStringLiteral Then InString := Not InString;
-      End;
-    End;
-    // Zwischenspeichern des eingelesenen Textes Unformatiert
-    akttmp := akt;
-    If Not FCaseSensitive Then akt := lowercase(akt); // Formatierung für nicht Case Sensitiv
+    akt := ''; // Initialisieren
+    akttmp := ''; // Initialisieren
+    aPos := 1; // Initialisieren
     (*
 
     Der Teil :
@@ -184,22 +183,26 @@ Begin
     wurde Eingefügt, da der parser das AllerLetze Zeichen Verschluckt hatte.
 
     *)
-    While (Length(Value) <> 0) Or (Length(Akt) <> 0) Do Begin // Solange es noch was zu betrachten gibt
+    While (aPos <= Length(Value)) Or (Length(Akt) <> 0) Do Begin // Solange es noch was zu betrachten gibt
       fall := false; // Eine alte Fallende Flanke Löschen.
-      While (Length(Value) <> 0) And (Length(akt) < Fscanlength) Do Begin
+      While (aPos <= Length(Value)) And ((Length(akt) < Fscanlength) Or (akt = '')) Do Begin
         // Weiterlesen im Text.
-        If Length(Value) <> 0 Then Begin
-          If FCaseSensitive Then // Wenn Casesensitive
-            akt := akt + Value[1] // Dann wird Akttmp eigentlich sinnlos.
-          Else
-            akt := akt + lowercase(Value[1]);
-          akttmp := akttmp + Value[1]; // Mitziehen von Akttmp
-          If (FStringLiteral <> #0) And (Incase = -1) Then Begin // Strings in Kommentaren werden Ignoriert
-            If value[1] = FStringLiteral Then Begin
-              InString := Not InString;
-            End;
-          End;
-          delete(Value, 1, 1); // Löschen des bereits eingelesenen Textes
+        If FCaseSensitive Then // Wenn Casesensitive
+          akt := akt + Value[aPos] // Dann wird Akttmp eigentlich sinnlos.
+        Else
+          akt := akt + lowercase(Value[aPos]);
+        akttmp := akttmp + Value[aPos]; // Mitziehen von Akttmp
+        inc(aPos);
+      End;
+      If (FStringLiteral <> #0) And (Incase = -1) Then Begin // Strings in Kommentaren werden Ignoriert
+        If Escaped Then Begin
+          Escaped := false;
+        End
+        Else If akttmp[1] = FStringLiteral Then Begin
+          InString := Not InString;
+        End
+        Else If InString And (FStringEscape <> #0) And (akttmp[1] = FStringEscape) Then Begin
+          Escaped := true;
         End;
       End;
       // Scannen nach den BeginnTockens
@@ -248,8 +251,8 @@ Begin
             End;
           End;
 {$IFDEF Windows}
-          If (Length(Akt) > 1) And Frules[i].Linewise Then // Sonderfall bei nur einzeilenweisem
-            If (Akt[1] = #13) And (Akt[2] = #10) Then Begin // Wenn die CRT erkannt wird
+          If (Length(Akt) > 0) And Frules[i].Linewise Then // Sonderfall bei nur einzeilenweisem
+            If (Akt[1] = #10) Or ((Length(Akt) > 1) And (Akt[1] = #13) And (Akt[2] = #10)) Then Begin // Wenn die CRT erkannt wird
 {$ELSE}
           If (Length(Akt) > 0) And Frules[i].Linewise Then // Sonderfall bei nur einzeilenweisem
             If (Akt[1] = #10) Then Begin // Wenn die CRT erkannt wird
@@ -290,8 +293,8 @@ Begin
         If FDellEmptyLines Then Begin // Wenn Leerzeilen Gelöscht werden müssen dann ist hier noch ein wenig Magic Notwendig.
 {$IFDEF Windows}
           If (akt[1] = #13) Or (akt[1] = #10) Then Begin // Wenn gerade CRT Gelesen wird
-            If (length(ochars) >= 2) Then Begin // schaun ob bereits crt gelesen wurde
-              If Not ((ochars[length(Ochars) - 1] = #13) And (ochars[length(Ochars)] = #10)) Then Begin // Wenn nicht crt gelesen wurde
+            If (length(ochars) >= 1) Then Begin // schaun ob bereits crt gelesen wurde
+              If (length(ochars) = 1) Or Not ((ochars[length(Ochars) - 1] = #13) And (ochars[length(Ochars)] = #10)) Then Begin // Wenn nicht crt gelesen wurde
 {$ELSE}
           If (akt[1] = #10) Then Begin // Wenn gerade CRT Gelesen wird
             If (length(ochars) >= 1) Then Begin // schaun ob bereits crt gelesen wurde

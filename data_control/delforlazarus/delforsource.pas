@@ -44,6 +44,7 @@ Resourcestring
   SDescrPFFile = 'Pretty-Format File';
   SDescrFormatting = 'Formatting commands';
   SFormatError = 'Delfor could not format the source file.';
+  SFormatChangedCode = 'Delfor would change the code in line %d, the source file is left unchanged.';
 
 Procedure Register;
 Var
@@ -107,7 +108,9 @@ Var
   End;
   i: Integer;
   Settings: TSettings;
-  Text: String;
+  Text, NewText: String;
+  ErrorLine: Integer;
+  Formatted: Boolean;
 Begin
   If (E = Nil) Or E.ReadOnly Then Exit;
   Text := E.Lines.Text;
@@ -124,12 +127,24 @@ Begin
   LoadSettins(@Settings);
   Formatter_Create;
   Try
-    Formatter_SetTextStr(PChar(Text));
-    If Not Formatter_Parse(@Settings, SizeOf(Settings)) Then Begin
+    Try
+      Formatter_SetTextStr(PChar(Text));
+      Formatted := Formatter_Parse(@Settings, SizeOf(Settings));
+    Except
+      On EFormatException Do // e.g. a line is too long
+        Formatted := False;
+    End;
+    If Not Formatted Then Begin
       MessageDlg(SFormatError, mtError, [mbOK], 0);
       Exit;
     End;
-    E.ReplaceLines(0, E.LineCount, String(Formatter_GetTextStr), True);
+    NewText := String(Formatter_GetTextStr);
+    ErrorLine := Formatter_Compare(PChar(E.Lines.Text), PChar(NewText));
+    If ErrorLine <> 0 Then Begin
+      MessageDlg(Format(SFormatChangedCode, [ErrorLine]), mtError, [mbOK], 0);
+      Exit;
+    End;
+    E.ReplaceLines(0, E.LineCount, NewText, True);
   Finally
     Formatter_Destroy;
   End;
@@ -167,6 +182,7 @@ End;
 Function DefaultSettings: TSettings;
 Begin
   With result Do Begin
+    ShortCut := 0;
     WrapLines := False;
     WrapPosition := 81;
     AlignCommentPos := 40;
@@ -208,6 +224,8 @@ Begin
     BlankProc := True;
     RemoveDoubleBlank := False;
     BlankSubProc := False;
+    SupportCOperands := False;
+    IdentifierCaseing := idUnchanged;
     StrCopy(StartCommentOut, '{(*}');
     StrCopy(EndCommentOut, '{*)}');
   End;

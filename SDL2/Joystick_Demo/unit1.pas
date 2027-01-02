@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* SDL2 Joystick Demo                                              20.11.2024 *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -24,6 +24,9 @@
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Add gamecontroller support                            *)
+(*               0.03 - FIX: with a loaded gamecontroller the joystick events *)
+(*                      were used too -> wrong axis / button or access        *)
+(*                      violation                                             *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -192,7 +195,7 @@ Begin
     halt;
   End;
 {$ENDIF}
-  caption := 'SDL-Joystick Demo ver. 0.02';
+  caption := 'SDL-Joystick Demo ver. 0.03';
   If SDL_Init(SDL_INIT_GAMECONTROLLER) <> 0 Then Begin
     showmessage('Error could not init SDL');
     halt;
@@ -211,9 +214,16 @@ Var
   event: TSDL_Event;
 Begin
   While SDL_PollEvent(@event) <> 0 Do Begin
+    If Not assigned(fsdlJoyStick) Then Continue;
+    // SDL sendet für einen Gamecontroller auch alle Joystick Events, deren Indizes passen aber nicht zu denen des Gamecontrollers
+    If (fsdlJoyStick Is TSDL_GameController) And ((event.type_ = SDL_JOYAXISMOTION) Or
+      (event.type_ = SDL_JOYBUTTONUP) Or (event.type_ = SDL_JOYBUTTONDOWN)) Then Continue;
     Case event.type_ Of
       SDL_JOYAXISMOTION: Begin // Eine Joystick Achse wurde geändert, diese überbehmen wir
           pb[event.jaxis.axis].Position := fsdlJoyStick.Axis[event.jaxis.axis];
+        End;
+      SDL_CONTROLLERAXISMOTION: Begin
+          pb[event.caxis.axis].Position := fsdlJoyStick.Axis[event.caxis.axis];
         End;
       SDL_JOYBUTTONUP,
         SDL_JOYBUTTONDOWN: Begin

@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ugwavi.pas                                                      ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -23,6 +23,10 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: AV on Close, if Open failed                      *)
+(*                      FIX: Length of the audio stream was wrong             *)
+(*                      FIX: Add_* destroyed the file, if the stream was read *)
+(*                      FIX: fourcc with less than 4 chars, ZLIB .. ZYYY      *)
 (*                                                                            *)
 (******************************************************************************)
 (*
@@ -224,7 +228,7 @@ Const
     'XXAN',
     'Y16', 'Y411', 'Y41P', 'Y444', 'Y8', 'YC12', 'YUV8', 'YUV9', 'YUVP', 'YUY2', 'YUYV', 'YV12', 'YV16',
     'YV92',
-    'ZLIB ZMBV ZPEG ZYGO ZYYY'
+    'ZLIB', 'ZMBV', 'ZPEG', 'ZYGO', 'ZYYY'
     );
   EOF = -1;
 
@@ -412,7 +416,11 @@ Begin
   ffile := Nil;
   If (Not check_fourcc(fourcc)) Then
     fLastError := fLastError + format('WARNING: given fourcc does not seem to be valid: %s' + LineEnding, [fourcc]);
-  If (fps < 1) Then exit;
+  fourcc := copy(fourcc + '    ', 1, 4); // Kürzere Codes werden mit Leerzeichen aufgefüllt
+  If (fps < 1) Then Begin
+    fLastError := fLastError + 'ERROR: fps needs to be > 0' + LineEnding;
+    exit;
+  End;
   fFile := TFileStream.Create(Filename, fmOpenWrite Or fmCreate);
   //	if ((out = fopen(filename, "wb+")) == NULL) {
   //		perror("gwavi_open: failed to open file for writing");
@@ -447,7 +455,7 @@ Begin
 
   //	/* set stream header */
   fstream_header_v.data_type := 'vids';
-  fstream_header_v.codec := copy(fourcc, 1, 4); // Sicherstellen, dass Codec max 4 byte hat ;)
+  fstream_header_v.codec := fourcc;
   fstream_header_v.time_scale := 1;
   fstream_header_v.data_rate := fps;
   fstream_header_v.buffer_size := (width * height * 3);
@@ -478,6 +486,7 @@ Begin
     fstream_header_a.codec[1] := chr(0);
     fstream_header_a.codec[2] := chr(0);
     fstream_header_a.codec[3] := chr(0);
+    fstream_header_a.data_length := 0;
     fstream_header_a.time_scale := 1;
     fstream_header_a.data_rate := audio^.samples_per_second;
     fstream_header_a.buffer_size := audio^.channels * (audio^.bits Div 8) * audio^.samples_per_second;
@@ -563,6 +572,7 @@ Begin
   If Not assigned(fFile) Then exit; // Fehler keine Zieldatei geöffnet !
   If Not assigned(Stream) Then exit;
   len := Stream.Size - Stream.Position;
+  If len <= 0 Then exit; // CopyFrom würde sonst den ganzen Stream schreiben
 
 
   //size_t maxi_pad;  /* if your frame is raggin, give it some paddin' */
@@ -640,6 +650,7 @@ Begin
   If Not assigned(fFile) Then exit; // Fehler keine Zieldatei geöffnet !
   If Not assigned(Stream) Then exit;
   len := Stream.Size - Stream.Position;
+  If len <= 0 Then exit; // CopyFrom würde sonst den ganzen Stream schreiben
 
   //  size_t maxi_pad;  /* in case audio bleeds over the 4 byte boundary  */
   //size_t t;
@@ -713,6 +724,7 @@ Var
   t: int64;
 Begin
   result := false;
+  If Not assigned(fFile) Then exit; // Fehler keine Zieldatei geöffnet !
   //  long t;
   //
   //	if (!gwavi) {
@@ -745,6 +757,9 @@ Begin
 
   //	/* reset some avi header fields */
   favi_header.number_of_frames := fstream_header_v.data_length;
+  // Add_Audio zählt Bytes, im Header steht die Anzahl der Samples (dwRate / dwScale)
+  If fstream_header_a.sample_size > 0 Then
+    fstream_header_a.data_length := fstream_header_a.data_length Div fstream_header_a.sample_size;
 
   t := fFile.Position;
   //	if ((t = ftell(ffile)) = -1)

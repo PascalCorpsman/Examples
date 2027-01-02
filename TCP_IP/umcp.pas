@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* TMCPServer                                                      26.11.2026 *)
 (*                                                                            *)
-(* Version     : 0.03                                                         *)
+(* Version     : 0.04                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -30,6 +30,14 @@
 (*                      Report protocol version 2025-11-25 on initialize      *)
 (*                      Optional interface parameter for Listen               *)
 (*               0.03 - Optional static Bearer token authentication per tool  *)
+(*               0.04 - Optional field "instructions" in initialize           *)
+(*                      ADD: ping                                             *)
+(*                      FIX: unknown methods got HTTP 400 instead of the      *)
+(*                           JSON-RPC error -32601, unknown notifications: 202*)
+(*                      FIX: HTTP 400 for not supported MCP-Protocol-Version  *)
+(*                      FIX: exceptions of a tool left the client without     *)
+(*                           answer, console servers stopped working          *)
+(*                      FIX: escape the server infos, robust "jsonrpc" check  *)
 (*                                                                            *)
 (******************************************************************************)
 (*
@@ -183,6 +191,8 @@ Type
 
     Function HandleMCPInitialize(Const aContent: TJSONObj): TPostResult;
     Function HandleNotificationInitialized(Const aContent: TJSONObj): TPostResult;
+    Function HandlePing(Const aContent: TJSONObj): TPostResult;
+    Function HandleUnknownMethod(Const aContent: TJSONObj; Const aMethod: String): TPostResult;
     Function HandleToolsList(Const aContent: TJSONObj): TPostResult;
     Function HandleToolCall(Const aContent: TJSONObj): TPostResult;
 
@@ -229,10 +239,11 @@ Function TMCPServer.CheckMCPRequest(Const aMethod: String;
   Const aHeader: TStrings): Integer;
 Var
   I, Separator: Integer;
-  Line, HeaderName, HeaderValue: String;
+  Line, HeaderName, HeaderValue, ProtocolVersion: String;
   HasOrigin, HasAuth: Boolean;
 Begin
   fCurrentRequestToken := '';
+  ProtocolVersion := '';
   HasOrigin := False;
   HasAuth := False;
   For I := 1 To aHeader.Count - 1 Do Begin
@@ -254,11 +265,23 @@ Begin
         fCurrentRequestToken := Trim(Copy(HeaderValue, 8, MaxInt));
       End;
       HasAuth := True;
+    End
+    Else If SameText(HeaderName, 'MCP-Protocol-Version') Then Begin
+      ProtocolVersion := HeaderValue;
     End;
   End;
   If aMethod <> 'POST' Then Begin
     fCurrentRequestToken := '';
     Exit(HTTP_Method_Not_Allowed);
+  End;
+  (*
+   * Not supported versions have to be rejected with 400. Clients that know both, the
+   * stateless revisions (>= 2026-07-28) and the older ones, need this to fall back to "initialize".
+   * All versions are dates (yyyy-mm-dd), so they can be compared as strings.
+   *)
+  If ProtocolVersion > MCP_PROTOCOL_VERSION Then Begin
+    fCurrentRequestToken := '';
+    Exit(HTTP_Bad_Request);
   End;
   Result := 0;
 End;
@@ -300,7 +323,7 @@ Begin
     value := TJSONValue(jo).Value;
     fs := DefaultFormatSettings; // Local copy, the settings of the application stay untouched
     fs.DecimalSeparator := '.';
-    If StrToFloat(value, fs) < 2.0 Then Begin
+    If StrToFloatDef(value, 0, fs) < 2.0 Then Begin
       Result.Content := StrToJSON('{}');
       exit;
     End;
@@ -314,9 +337,12 @@ Begin
     Case value Of
       'initialize': result := HandleMCPInitialize(aContent);
       'notifications/initialized': result := HandleNotificationInitialized(aContent);
+      'ping': result := HandlePing(aContent);
       'tools/list': result := HandleToolsList(aContent);
       'tools/call': result := HandleToolCall(aContent);
       'prompts/list': result := HandlePromptsList(aContent);
+    Else
+      result := HandleUnknownMethod(aContent, TJSONValue(jo).Value);
     End;
     (*
      * das ist der 400, das verstehen wir nicht
@@ -354,11 +380,11 @@ Begin
     '  "capabilities": {' +
     '  },' +
     '  "serverInfo": {' +
-    '    "name": "' + fServerInfo.Name + '",';
+    '    "name": ' + StringToJsonString(fServerInfo.Name) + ',';
   If fServerInfo.Title <> '' Then Begin
-    s := s + '    "title":"' + fServerInfo.Title + '",';
+    s := s + '    "title":' + StringToJsonString(fServerInfo.Title) + ',';
   End;
-  s := s + '    "version": "' + fServerInfo.Version + '"' +
+  s := s + '    "version": ' + StringToJsonString(fServerInfo.Version) +
     '  }' +
     '}' +
     '}';
@@ -424,6 +450,46 @@ Begin
   result.HTTPCode := HTTP_Accepted;
   result.Content := Nil;
   fisInitialized := true;
+End;
+
+Function TMCPServer.HandlePing(Const aContent: TJSONObj): TPostResult;
+(*
+  Eine Typische Anfrage sieht so aus:
+  {
+    "jsonrpc": "2.0",
+    "id": "123",
+    "method": "ping"
+  }
+*)
+Var
+  id: TJSONValue;
+  jn: TJSONNode;
+Begin
+  jn := TJSONNode.Create;
+  jn.AddObj(TJSONValue.Create('jsonrpc', '2.0', true));
+  id := CloneIDFromContent(aContent);
+  If Assigned(id) Then
+    jn.AddObj(id);
+  jn.AddObj(TJSONNodeObj.Create('result', TJSONNode.Create)); // Leeres Ergebnis = "bin noch da"
+  result.HTTPCode := HTTP_OK;
+  result.Content := jn;
+End;
+
+Function TMCPServer.HandleUnknownMethod(Const aContent: TJSONObj;
+  Const aMethod: String): TPostResult;
+Var
+  id: TJSONValue;
+Begin
+  id := CloneIDFromContent(aContent);
+  If Assigned(id) Then Begin
+    result.HTTPCode := HTTP_OK; // Auch ein Fehler ist HTTP_OK, RPC "tickt" da anders ;)
+    result.Content := CreateErrorResponce('Method not found: ' + aMethod, JSONRPC_METHOD_NOT_FOUND, id);
+  End
+  Else Begin
+    // Ohne ID ist es eine Notification (z.B. notifications/cancelled), die werden nie beantwortet
+    result.HTTPCode := HTTP_Accepted;
+    result.Content := Nil;
+  End;
 End;
 
 Function TMCPServer.HandleToolsList(Const aContent: TJSONObj): TPostResult;
@@ -526,7 +592,7 @@ Begin
   name := aContent.FindPath('params.name');
   arguments := aContent.FindPath('params.arguments');
   If Not (name Is TJSONValue) Or (Assigned(arguments) And Not (arguments Is TJSONNode)) Then Begin
-    result.Content := CreateErrorResponce('PARSE_ERROR', JSONRPC_PARSE_ERROR, id);
+    result.Content := CreateErrorResponce('Invalid params: "name" (string) needed, "arguments" has to be an object', JSONRPC_INVALID_PARAMS, id);
     exit;
   End;
   sname := lowercase(TJSONValue(name).Value);
@@ -550,9 +616,16 @@ Begin
         Arguments := EmptyArguments;
       End;
       Try
-        res := fTools[i].Callback(self, Arguments);
-      Finally
-        EmptyArguments.Free;
+        Try
+          res := fTools[i].Callback(self, Arguments);
+        Finally
+          EmptyArguments.Free;
+        End;
+      Except
+        On e: Exception Do Begin // Ohne Antwort würde der Client ewig warten
+          result.Content := CreateErrorResponce('Internal error: ' + e.Message, JSONRPC_INTERNAL_ERROR, id);
+          exit;
+        End;
       End;
       If assigned(res.Content) Then Begin
         jn := TJSONNode.Create;
@@ -597,8 +670,7 @@ Begin
   Result.HTTPCode := HTTP_OK; // Auch ein Fehler ist HTTP_OK, RPC "tickt" da anders ;)
   id := CloneIDFromContent(aContent);
   If Not fCapabilities.prompts Then Begin
-    // TODO: die Fehlermeldung und der Code stimmen noch nicht -> KI fragen
-    result.Content := CreateErrorResponce('Prompts not supported', JSONRPC_INVALID_REQUEST, id);
+    result.Content := CreateErrorResponce('Method not found: prompts/list', JSONRPC_METHOD_NOT_FOUND, id);
     exit;
   End;
   s :=

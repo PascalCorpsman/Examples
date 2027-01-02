@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uRest.pas                                                       11.08.2025 *)
 (*                                                                            *)
-(* Version     : 0.08                                                         *)
+(* Version     : 0.10                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -31,6 +31,12 @@
 (*               0.07 - Cleanup and add 202                                   *)
 (*               0.08 - Optional interface parameter for TRestServer.Listen   *)
 (*               0.09 - Decode chunked HTTP message bodies                    *)
+(*               0.10 - FIX: pipelined requests truncated a running responce  *)
+(*                      FIX: query values lost everything behind a second =   *)
+(*                      FIX: memleak if a POST body is not valid JSON         *)
+(*                      FIX: TRestClient did not send the Host header         *)
+(*                      FIX: TRestClient lost the rest of big POST requests   *)
+(*                      Allocate the body as it arrives, not by its length    *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -99,13 +105,14 @@ Type
     fHeader: TStringList;
     fBody: TStringList; // TODO: Das wäre als TMemoryStream wahrscheinlich Sinnvoller !
     fBodyByteCount: integer;
-    fChunkBytesRemaining: Integer;
+    fChunkBytesRemaining: Integer; // Bytes missing in the actual chunk, without chunks: in the body
     fBodyBuffer: String;
     fActualReceivedLine: String;
     fHasFramingError: Boolean;
     Procedure Reset;
     Procedure EvaluateReceivedHeader;
     Procedure ReceiveChunkLine(aData: Byte);
+    Procedure ReceiveBodyByte(aData: Byte);
     Procedure CompleteDocument;
   public
     UserData: Pointer;
@@ -209,6 +216,7 @@ Type
   TRestClient = Class
   private
     fConnected: Boolean;
+    fHost: String; // Value for the "Host" header
     fhttpReceiver: THTTPReceiver;
     fStatus: TStatus;
     fTCPConnection: TLTcp;
@@ -216,12 +224,18 @@ Type
     FOnConnect_Captured: TLSocketEvent;
     FOnDisconnect_Captured: TLSocketEvent;
     FOnError_Captured: TLSocketErrorEvent;
+    FOnCanSend_Captured: TLSocketEvent;
+
+    // Sende / Out Buffer
+    fOutBuffer: String;
+    fOutBuffPos: Integer;
 
     Procedure OnConnect(aSocket: TLSocket);
     Procedure OnDisconnect(aSocket: TLSocket);
     Procedure OnError(Const msg: String; aSocket: TLSocket);
-    //Procedure OnCanSend(aSocket: TLSocket); -- Eigentlich können wir uns das sparen, weil die Lnet Komponente einen 64K Puffer hat und der Reichen müsste, sonst muss das rein wie beim Server
+    Procedure OnCanSend(aSocket: TLSocket);
     Procedure OnReceive(aSocket: TLSocket);
+    Procedure SendRequest(Const aRequest: String);
 
     Procedure OnReceiveHTTPDocument(Sender: TObject; Const Header: TStrings; Body: TStrings);
     // Schaut ob noch Callbacks offen sind und Sendet an diese die msg
@@ -318,19 +332,20 @@ End;
 
 Function ParseQueryParams(Const Query: String): TUriParameters;
 Var
-  Pair, Pairs: TStringArray;
-  i: Integer;
+  Pairs: TStringArray;
+  i, p: Integer;
 Begin
   result := Nil;
   pairs := query.Split('&');
   setlength(result, length(Pairs));
   For i := 0 To high(Pairs) Do Begin
-    pair := pairs[i].Split('=');
-    result[i].Name := DecodeURLElement(pair[0]);
-    If length(pair) > 1 Then Begin
-      result[i].Value := DecodeURLElement(pair[1]);
+    p := pos('=', Pairs[i]); // Only the first = is the separator, the value can have further ones (e.g. base64)
+    If p > 0 Then Begin
+      result[i].Name := DecodeURLElement(copy(Pairs[i], 1, p - 1));
+      result[i].Value := DecodeURLElement(copy(Pairs[i], p + 1, length(Pairs[i])));
     End
     Else Begin
+      result[i].Name := DecodeURLElement(Pairs[i]);
       result[i].Value := '';
     End;
   End;
@@ -494,7 +509,7 @@ Begin
     CompleteDocument
   Else Begin
     fHTTPReceivingState := rsBody;
-    SetLength(fBodyBuffer, ContentLength);
+    fChunkBytesRemaining := ContentLength;
   End;
 End;
 
@@ -545,6 +560,15 @@ Begin
   fActualReceivedLine := '';
 End;
 
+Procedure THTTPReceiver.ReceiveBodyByte(aData: Byte);
+Begin
+  If fBodyByteCount = Length(fBodyBuffer) Then
+    SetLength(fBodyBuffer, Min(Int64(MaxInt), Max(Int64(1024), Int64(fBodyByteCount) * 2)));
+  Inc(fBodyByteCount);
+  fBodyBuffer[fBodyByteCount] := Chr(aData);
+  Dec(fChunkBytesRemaining);
+End;
+
 Procedure THTTPReceiver.ReceiveByte(aData: Byte);
 Begin
   If fHasFramingError Then Exit;
@@ -566,17 +590,12 @@ Begin
         End;
       End;
     rsBody: Begin
-        Inc(fBodyByteCount);
-        fBodyBuffer[fBodyByteCount] := Chr(aData);
-        If fBodyByteCount = Length(fBodyBuffer) Then CompleteDocument;
+        ReceiveBodyByte(aData);
+        If fChunkBytesRemaining = 0 Then CompleteDocument;
       End;
     rsChunkSize, rsChunkTrailers: ReceiveChunkLine(aData);
     rsChunkData: Begin
-        If fBodyByteCount = Length(fBodyBuffer) Then
-          SetLength(fBodyBuffer, Min(Int64(MaxInt), Max(Int64(1024), Int64(fBodyByteCount) * 2)));
-        Inc(fBodyByteCount);
-        fBodyBuffer[fBodyByteCount] := Chr(aData);
-        Dec(fChunkBytesRemaining);
+        ReceiveBodyByte(aData);
         If fChunkBytesRemaining = 0 Then fHTTPReceivingState := rsChunkDataCR;
       End;
     rsChunkDataCR: Begin
@@ -890,6 +909,7 @@ Begin
       j := jp.Parse(Body.Text);
     Except
       // Fehler Anfrage nicht Parsbar
+      jp.Free;
       SendResponce(
         HTTP_Bad_Request, '{"error":' + StringToJsonString('Post ' + Path + ' without valid data') + '}',
         aSocket
@@ -959,9 +979,13 @@ Begin
       Header + CRT
       ;
   End;
-  pu^.OutBuffer.Clear;
+  // The client can send the next request before it got the whole last responce -> append, if there is still something to send
+  If pu^.OutBuffPos >= pu^.OutBuffer.Size Then Begin
+    pu^.OutBuffer.Clear;
+    pu^.OutBuffPos := 0;
+  End;
+  pu^.OutBuffer.Position := pu^.OutBuffer.Size;
   pu^.OutBuffer.Write(res[1], length(res));
-  pu^.OutBuffPos := 0;
   OnCanSend(aSocket);
 End;
 
@@ -1021,12 +1045,13 @@ Begin
   FOnConnect_Captured := fTCPConnection.OnConnect;
   FOnDisconnect_Captured := fTCPConnection.OnDisconnect;
   FOnError_Captured := fTCPConnection.OnError;
+  FOnCanSend_Captured := fTCPConnection.OnCanSend;
 
   // Einhängen unserer Komponente
   fTCPConnection.OnConnect := @OnConnect;
   fTCPConnection.OnDisconnect := @OnDisconnect;
   fTCPConnection.OnReceive := @OnReceive;
-  //fTCPConnection.OnCanSend := @OnCanSend;
+  fTCPConnection.OnCanSend := @OnCanSend;
   fTCPConnection.OnError := @OnError;
 
   fStatus := sIdle;
@@ -1041,6 +1066,7 @@ Begin
   fTCPConnection.OnConnect := FOnConnect_Captured;
   fTCPConnection.OnDisconnect := FOnDisconnect_Captured;
   fTCPConnection.OnError := FOnError_Captured;
+  fTCPConnection.OnCanSend := FOnCanSend_Captured;
 
   fhttpReceiver.free;
   fhttpReceiver := Nil;
@@ -1084,6 +1110,8 @@ Procedure TRestClient.OnConnect(aSocket: TLSocket);
 Begin
   fHTTPReceiver.Reset;
   fStatus := sIdle;
+  fOutBuffer := '';
+  fOutBuffPos := 0;
   fConnected := true;
   If assigned(FOnConnect_Captured) Then FOnConnect_Captured(aSocket);
 End;
@@ -1100,6 +1128,27 @@ Begin
   fConnected := false;
   HandleMessage(msg);
   If assigned(FOnError_Captured) Then FOnError_Captured(msg, aSocket);
+End;
+
+Procedure TRestClient.OnCanSend(aSocket: TLSocket);
+Var
+  cnt: Integer;
+Begin
+  While fOutBuffPos < length(fOutBuffer) Do Begin
+    cnt := fTCPConnection.Send(fOutBuffer[fOutBuffPos + 1], min(64 * 1024, length(fOutBuffer) - fOutBuffPos), aSocket);
+    // Der Puffer ist voll -> lNet ruft OnCanSend wieder auf, oder ein Fehler, dann kann OnError uns schon freigegeben haben
+    If cnt <= 0 Then exit;
+    fOutBuffPos := fOutBuffPos + cnt;
+  End;
+  fOutBuffer := '';
+  fOutBuffPos := 0;
+End;
+
+Procedure TRestClient.SendRequest(Const aRequest: String);
+Begin
+  fOutBuffer := aRequest;
+  fOutBuffPos := 0;
+  OnCanSend(Nil);
 End;
 
 Procedure TRestClient.OnReceive(aSocket: TLSocket);
@@ -1194,8 +1243,9 @@ Begin
     fGetPath := copy(fGetPath, 1, pos('?', fGetPath) - 1);
   End;
   fhttpReceiver.Reset;
-  fTCPConnection.SendMessage(
+  SendRequest(
     'GET ' + Path + ' HTTP/1.1' + CRT +
+    'Host: ' + fHost + CRT +
     'Content-Type: application/json' + CRT +
     CRT
     );
@@ -1221,8 +1271,9 @@ Begin
   End;
   fhttpReceiver.Reset;
   s := Data.ToString();
-  fTCPConnection.SendMessage(
+  SendRequest(
     'POST ' + Path + ' HTTP/1.1' + CRT +
+    'Host: ' + fHost + CRT +
     'Content-Type: application/json' + CRT +
     'Content-Length: ' + inttostr(length(s)) + CRT +
     CRT +
@@ -1233,6 +1284,9 @@ End;
 
 Function TRestClient.Connect(IP: String; Port: integer): Boolean;
 Begin
+  fHost := IP;
+  If pos(':', fHost) <> 0 Then fHost := '[' + fHost + ']'; // IPV-6
+  If Port <> 80 Then fHost := fHost + ':' + inttostr(Port);
   result := fTCPConnection.Connect(IP, Port);
   fhttpReceiver.Reset;
   fStatus := sIdle;

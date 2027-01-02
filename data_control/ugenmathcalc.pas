@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ugenmathcalc.pas                                                 1.11.2007 *)
 (*                                                                            *)
-(* Version     : 0.11                                                         *)
+(* Version     : 0.14                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -23,14 +23,7 @@
 (*               implementation, nor anything other that could happen         *)
 (*               or go wrong, use at your own risk.                           *)
 (*                                                                            *)
-(* Known Issues:                                                              *)
-(*              - bei Unären Operanden, kann es vorkommen, das ein noch nicht *)
-(*                evaluierter Baum geschluckt wird                            *)
-(*                => Dann wird das Ergebniss ungültig.                        *)
-(*                Workaround : Durch anpassen der Bindungsstärke der Unären   *)
-(*                             Operanden kann dieses Problem meistens         *)
-(*                             umschifft werden. Wenn nicht fängt der Code    *)
-(*                             dies nun mittels AV ab.                        *)
+(* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Conversion to Unicode                                 *)
@@ -47,6 +40,14 @@
 (*               0.09 - Fixed parsing direction for binary Operands           *)
 (*               0.10 - Anpassungen für 64-Bit Systeme                        *)
 (*               0.11 - Fix Memleak bei Short-Circuit Evaluation              *)
+(*               0.12 - Fix AV on empty brackets "()"                         *)
+(*                      Fix Memleaks on invalid formulas and callback vars    *)
+(*                      Parse did not work correct after an exception         *)
+(*                      Parse does not change the given TokenList anymore     *)
+(*               0.13 - Added SamePriority for binary operators with equal    *)
+(*                      binding (e.g. 6 * 2 div 4)                            *)
+(*               0.14 - Fix Unary operators in front of others, "- sin(1)"    *)
+(*                      Raise exception if the brackets do not match          *)
 (*                                                                            *)
 (******************************************************************************)
 Unit ugenmathcalc;
@@ -181,25 +182,30 @@ Type
 {$ENDIF}
     BinProc: TBinProc;
     SBinProc: TShortBinProc;
+    SamePriority: Boolean; // Wenn True, dann bindet der Operator genauso stark, wie der Operator davor
     Identifer: String;
   End;
+
+  TCalcTreeList = Array Of PCalcTree;
 
   // Die Klasse die alles macht
   TGenMathCalc = Class
   private
-    fRecDepth: integer;
     // die Operatoren
     FOperators: Array Of TOperator;
     FOperatorList: TOperatorList; // Eine Liste aller verwendeten Operatoren
     FUnaryModifiierList: TModifiierList; // Eine Liste Aller Unären Operatoren, welche vor dem Parsen konvertiert werden müssen
     Function CheckKlammern(Tokenlist: TTokenarray): Boolean; // Gibt True zurück wenn die Klammerung korreckt ist.
     Function CalcHelper(Value: PCalcTree): Pointer; // Rechnet einen TCalctree aus
+    Function NeedsFree(Value: PCalcTree): Boolean; // True, wenn das Ergebnis von Value ein Zwischenergebnis ist
+    Function ParseTokens(TokenList: TTokenarray; Varlist: TVarlist): PCalcTree; // Parst TokenList, und gibt im Fehlerfall alles wieder frei
+    Function ParseHelper(Var TokenList: TTokenarray; Varlist: TVarlist; Var Zwischenliste: TCalcTreeList): PCalcTree;
   public
     OnCreateValue: TCreateProc; // Wird aufgerufen wenn der Parser einen Token in eine Value umwandeln mus
     OnFreeValue: TFreeProc; // Wird aufgerufen um die Pointer entsprechend wieder Frei zu geben
     Constructor Create;
     Destructor Destroy; override;
-    Procedure AddBinOP(Identifer: String; Proc: TBinProc);
+    Procedure AddBinOP(Identifer: String; Proc: TBinProc; SamePriority: Boolean = false); // SamePriority = True => bindet genauso stark, wie der davor angefügte Binäre Operator (Auswertung von Links nach Rechts)
     Procedure AddShortBinOP(Identifer: String; Proc: TShortBinProc);
 {$IFDEF Beidseitig}
     Procedure AddUnOP_Left(Identifer: String; Proc: TUnProc);
@@ -208,7 +214,7 @@ Type
     Procedure AddUnOP(Identifer: String; Proc: TUnProc);
 {$ENDIF}
     Procedure ClearOPs; // Löscht die Liste der Operanden
-    Function Parse(TokenList: TTokenarray; Varlist: TVarlist): PCalcTree; // Parst den Baum aus der Tokenliste
+    Function Parse(TokenList: TTokenarray; Varlist: TVarlist): PCalcTree; // Parst den Baum aus der Tokenliste, Nil wenn diese leer ist, Exception wenn die Formel ungültig ist
     Function Calc(Value: PCalcTree; Out Result_is_Value: Boolean): Pointer; // Rechnet einen TCalctree aus
     Procedure FreeCalcTree(Value: PCalcTree);
   End;
@@ -419,7 +425,7 @@ Begin
     inUnary := -1;
     // Schaun ob der Token in der Unary Liste ist
     For j := 0 To high(UnaryModifierList) Do Begin
-      If TokenList[i].Value = UnaryModifierList[j].FromOP Then Begin
+      If lowercase(TokenList[i].Value) = UnaryModifierList[j].FromOP Then Begin
         inUnary := j;
         break;
       End;
@@ -427,7 +433,7 @@ Begin
     inOP := -1;
     If (i > 0) Then Begin
       For j := 0 To high(Operators) Do Begin
-        If (TokenList[i - 1].Value = Operators[j]) Then Begin
+        If (lowercase(TokenList[i - 1].Value) = Operators[j]) Then Begin
           inOP := j;
           break;
         End;
@@ -449,7 +455,6 @@ Constructor TGenMathCalc.Create;
 Begin
   Inherited;
   Setlength(Foperators, 0);
-  fRecDepth := 0;
   setlength(FOperatorList, 0);
 End;
 
@@ -458,7 +463,8 @@ Begin
   ClearOPs;
 End;
 
-Procedure TGenMathCalc.AddBinOP(Identifer: String; Proc: TBinProc);
+Procedure TGenMathCalc.AddBinOP(Identifer: String; Proc: TBinProc;
+  SamePriority: Boolean);
 Var
   i: Integer;
 Begin
@@ -470,9 +476,16 @@ Begin
     Raise Exception.create('Error Identiferlength has to be grater 0.');
   For i := 0 To High(Foperators) Do
     //If Foperators[i].Identifer = Identifer Then
-    If (Foperators[i].Identifer = Identifer) And assigned(Foperators[i].BinProc) Then
+    If (Foperators[i].Identifer = Identifer) And (assigned(Foperators[i].BinProc) Or assigned(Foperators[i].SBinProc)) Then
       Raise Exception.create('Error double used Identifer.');
+  If SamePriority Then Begin
+    If high(Foperators) = -1 Then
+      Raise Exception.create('Error, there is no operator with the same priority.');
+    If Not (assigned(Foperators[high(Foperators)].BinProc) Or assigned(Foperators[high(Foperators)].SBinProc)) Then
+      Raise Exception.create('Error, there is no binary operator with the same priority.');
+  End;
   setlength(Foperators, high(Foperators) + 2);
+  Foperators[high(Foperators)].SamePriority := SamePriority;
   //  Foperators[high(Foperators)].Unaer := False;
   Foperators[high(Foperators)].BinProc := Proc;
   Foperators[high(Foperators)].SBinProc := Nil;
@@ -509,7 +522,7 @@ Begin
     Raise Exception.create('Error Identiferlength has to be grater 0.');
   For i := 0 To High(Foperators) Do
     //If Foperators[i].Identifer = Identifer Then
-    If (Foperators[i].Identifer = Identifer) And assigned(Foperators[i].BinProc) Then
+    If (Foperators[i].Identifer = Identifer) And (assigned(Foperators[i].BinProc) Or assigned(Foperators[i].SBinProc)) Then
       Raise Exception.create('Error double used Identifer.');
   setlength(Foperators, high(Foperators) + 2);
   //  Foperators[high(Foperators)].Unaer := False;
@@ -668,12 +681,18 @@ Begin
   *)
   If assigned(Value) Then Begin
     result := calcHelper(Value);
-    Result_is_Value := Value^.isValue;
+    Result_is_Value := Not NeedsFree(Value);
   End
   Else Begin
     result := Nil;
     Result_is_Value := true;
   End;
+End;
+
+Function TGenMathCalc.NeedsFree(Value: PCalcTree): Boolean;
+Begin
+  // Das Ergebnis eines Operators und die von einem Callback erzeugte Variable gehören niemandem.
+  result := (Not Value^.isValue) Or Value^.isCallback;
 End;
 
 Function TGenMathCalc.CalcHelper(Value: PCalcTree): Pointer;
@@ -711,9 +730,9 @@ Begin
           End;
           result := fOperators[Value^.Operation].SBinProc(l, r, dummy);
           If assigned(OnFreeValue) Then Begin
-            If Value^.Left^.Operation <> -1 Then
+            If NeedsFree(Value^.Left) Then
               OnFreeValue(l);
-            If Value^.Right^.Operation <> -1 Then
+            If NeedsFree(Value^.Right) Then
               OnFreeValue(r);
           End
           Else
@@ -721,7 +740,7 @@ Begin
         End
         Else Begin
           If assigned(OnFreeValue) Then Begin
-            If Value^.Left^.Operation <> -1 Then
+            If NeedsFree(Value^.Left) Then
               OnFreeValue(l);
             // Der Rechte Ast mus nicht Frei gegeben werden, da er ja nicht evaluiert wurde.
             // If Value^.Right^.Operation <> -1 Then
@@ -739,9 +758,9 @@ Begin
         result := fOperators[Value^.Operation].BinProc(l, r);
         // Freigeben der Zwischenergebnisse
         If assigned(OnFreeValue) Then Begin
-          If Value^.Left^.Operation <> -1 Then
+          If NeedsFree(Value^.Left) Then
             OnFreeValue(l);
-          If Value^.Right^.Operation <> -1 Then
+          If NeedsFree(Value^.Right) Then
             OnFreeValue(r);
         End
         Else
@@ -756,7 +775,7 @@ Begin
         result := fOperators[Value^.Operation].UnProc_left(r);
         // Freigeben der Zwischenergebnisse
         If assigned(OnFreeValue) Then Begin
-          If Value^.Right^.Operation <> -1 Then
+          If NeedsFree(Value^.Right) Then
             OnFreeValue(r);
         End
         Else
@@ -767,7 +786,7 @@ Begin
         result := fOperators[Value^.Operation].UnProc_Right(l);
         // Freigeben der Zwischenergebnisse
         If assigned(OnFreeValue) Then Begin
-          If Value^.Left^.Operation <> -1 Then
+          If NeedsFree(Value^.Left) Then
             OnFreeValue(l);
         End
         Else
@@ -778,7 +797,7 @@ Begin
       result := fOperators[Value^.Operation].UnProc(r);
       // Freigeben der Zwischenergebnisse
       If assigned(OnFreeValue) Then Begin
-        If Value^.Right^.Operation <> -1 Then
+        If NeedsFree(Value^.Right) Then
           OnFreeValue(r);
       End
       Else
@@ -790,6 +809,45 @@ End;
 
 Function TGenMathCalc.Parse(TokenList: TTokenarray;
   Varlist: TVarlist): PCalcTree;
+Var
+  i: Integer;
+Begin
+  For i := 0 To high(TokenList) Do Begin
+    If pos(InternalSymbol, TokenList[i].Value) <> 0 Then Begin
+      Raise exception.create('Error "' + InternalSymbol + '" not allowed in tokenlist.');
+    End;
+  End;
+  If (length(TokenList) <> 0) And Not CheckKlammern(TokenList) Then Begin
+    Raise Exception.Create('Error invalid formula, the brackets do not match.');
+  End;
+  setlength(TokenList, length(TokenList)); // Beim Parsen wird die Liste verändert, das darf der Aufrufer nicht merken
+  result := ParseTokens(TokenList, Varlist);
+End;
+
+Function TGenMathCalc.ParseTokens(TokenList: TTokenarray; Varlist: TVarlist
+  ): PCalcTree;
+Var
+  Zwischenliste: TCalcTreeList;
+  i: Integer;
+Begin
+  Zwischenliste := Nil;
+  Try
+    result := ParseHelper(TokenList, Varlist, Zwischenliste);
+  Except
+    For i := 0 To high(Zwischenliste) Do Begin
+      FreeCalcTree(Zwischenliste[i]);
+    End;
+    For i := 0 To high(TokenList) Do Begin
+      If TokenList[i].Value = InternalSymbol Then Begin // Geparste Klammern, die noch nicht in der Zwischenliste sind
+        FreeCalcTree(PtrIntToPtr(TokenList[i].Line));
+      End;
+    End;
+    Raise;
+  End;
+End;
+
+Function TGenMathCalc.ParseHelper(Var TokenList: TTokenarray; Varlist: TVarlist;
+  Var Zwischenliste: TCalcTreeList): PCalcTree;
 
   Function isvar(Value: String): Integer;
   Var
@@ -827,9 +885,16 @@ Function TGenMathCalc.Parse(TokenList: TTokenarray;
       End;
   End;
 
+  // True, wenn Rechts von index ein Unärer Operator steht, der selbst noch keinen Operanden hat, z.B. das "-" in "- sin 1"
+  Function WaitForUnOP(index: Integer; Const S: Array Of PCalcTree): Boolean;
+  Begin
+    result := (index < High(s)) And (Not s[index + 1]^.alreadyParsed) And
+      assigned(FOperators[s[index + 1]^.Operation].UnProc);
+  End;
+
   Function PosP(Substr: Integer; Const S: Array Of PCalcTree): Integer;
   Var
-    i: Integer;
+    i, Last: Integer;
   Begin
 {$IFDEF Beidseitig}
 {$WARNING ACHTUNG bei Beidseitig Unären Operatoren muss die Suchrichtung der Bindungsrichtung der Operatoren angepasst werden !!}
@@ -838,16 +903,20 @@ Function TGenMathCalc.Parse(TokenList: TTokenarray;
     If assigned(FOperators[Substr].UnProc) Then Begin
       // Unäre Operanden müssen von Rechts nach Links geparst werden
       For i := High(s) Downto 0 Do Begin
-        If (s[i]^.Operation = Substr) And Not (s[i]^.alreadyParsed) Then Begin
+        If (s[i]^.Operation = Substr) And Not (s[i]^.alreadyParsed) And Not WaitForUnOP(i, s) Then Begin
           result := i;
           break;
         End;
       End;
     End
     Else Begin
+      // Alle Operatoren mit gleicher Bindung werden gemeinsam gesucht
+      Last := Substr;
+      While (Last < high(FOperators)) And FOperators[Last + 1].SamePriority Do
+        inc(Last);
       // Bei Binären Operanden muss von Links nach Rechts geparst werden, sonst wäre 6 - 3 - 3 = 6
       For i := 0 To High(s) Do Begin
-        If (s[i]^.Operation = Substr) And Not (s[i]^.alreadyParsed) Then Begin
+        If (s[i]^.Operation >= Substr) And (s[i]^.Operation <= Last) And Not (s[i]^.alreadyParsed) And Not WaitForUnOP(i, s) Then Begin
           result := i;
           break;
         End;
@@ -871,30 +940,19 @@ Var
   i, j, k, m: Integer;
   l: TTokenarray;
   p: PCalctree;
-  zwischenliste: Array Of PCalcTree;
   v: String;
 Begin
   result := Nil;
-  Zwischenliste := Nil;
   If High(Foperators) = -1 Then
     Raise Exception.create('Error no Operators are defined.');
   If Not CheckKlammern(Tokenlist) Then Begin // Schnell Check auf Konsistente Klammerung
     exit;
   End;
-  inc(fRecDepth);
   // Initialisierung
   For i := 0 To High(Varlist) Do Begin
     Varlist[i].Name := Lowercase(Varlist[i].Name);
     If pos(InternalSymbol, Varlist[i].Name) <> 0 Then Begin
       Raise exception.create('Error "' + InternalSymbol + '" not allowed in Varlist.');
-    End;
-  End;
-  // Die gültigen Token dürfen nur geprüft werden wenn die Routine aufgerufen werden sonst käme die AV
-  If (fRecDepth = 1) Then Begin
-    For i := 0 To high(TokenList) Do Begin
-      If pos(InternalSymbol, TokenList[i].Value) <> 0 Then Begin
-        Raise exception.create('Error "' + InternalSymbol + '" not allowed in tokenlist.');
-      End;
     End;
   End;
   // Behandlung der Klammerung ..
@@ -906,10 +964,15 @@ Begin
         // Umbasteln so das die Tokenliste nun nur den innersten Klammerausdruck hat.
         l := Nil;
         setlength(l, j - k - 1);
-        For m := 0 To High(l) Do
+        For m := 0 To High(l) Do Begin
           l[m] := Tokenlist[k + m + 1];
+          Tokenlist[k + m + 1].Value := ''; // Ab jetzt ist l für die Bäume innerer Klammern zuständig
+        End;
         // Parsen des Klammerausdruckes
-        p := Parse(l, varlist);
+        p := ParseTokens(l, varlist);
+        If Not assigned(p) Then Begin // Eine leere Klammer
+          Raise Exception.Create('Error invalid formula.');
+        End;
         // Und ersetzen der Klammer durch ihr Ergebniss
         TokenList[k].Value := InternalSymbol;
         TokenList[k].Line := PtrToPtrInt(p);
@@ -930,6 +993,7 @@ Begin
     // Da stand mal ein Klammerausdruck den Basteln wir nun einfach wieder in den Baum.
     If v = InternalSymbol Then Begin
       Zwischenliste[i] := PtrIntToPtr(Tokenlist[i].Line);
+      Tokenlist[i].Value := '';
       continue;
     End;
     new(Zwischenliste[i]);
@@ -969,25 +1033,24 @@ Begin
     End;
     // Wenn unser Token eine ganz normale "Zahl" ist
     Zwischenliste[i]^.Operation := -1;
-    Zwischenliste[i]^.isvalue := true;
+    Zwischenliste[i]^.isvalue := false; // Erst wenn es Value gibt, darf diese auch wieder freigegeben werden
     Zwischenliste[i]^.isvar := false;
     Zwischenliste[i]^.isCallback := false;
     If assigned(OnCreateValue) Then
       Zwischenliste[i]^.Value := OnCreateValue(Tokenlist[i].Value)
     Else
       Raise Exception.create('Error no OnCreateValue function set.');
+    Zwischenliste[i]^.isvalue := true;
   End;
   // Berechnen entsprechend der Bindungen
-  For i := 0 To high(Foperators) Do Begin
+  i := 0;
+  While i <= high(Foperators) Do Begin
     j := PosP(i, Zwischenliste);
     While j <> -1 Do Begin // So lange es den Operator gibt müssen wir ihn Parsen
       If assigned(Foperators[i].BinProc) Or assigned(Foperators[i].SBinProc) Then Begin // Für Binäre Operatoren
         If (j = high(Zwischenliste)) Or (j = 0) Then Begin // Der Binäre Operator kann nicht als letztes oder erstes Element stehen, da er nicht Links und Rechts schlucken kann..
           Raise Exception.Create('Error invalid formula.');
         End;
-        Zwischenliste[j]^.Left := Zwischenliste[j - 1];
-        Zwischenliste[j]^.Right := Zwischenliste[j + 1];
-        Zwischenliste[j]^.alreadyParsed := True;
         If Not zwischenliste[j + 1]^.alreadyParsed Then Begin
           // Todo : Das hier ist ein selbstgemachtes Problem uns sollte bereinigt werden !!
           (*
@@ -1003,6 +1066,9 @@ Begin
            *)
           Raise Exception.create('TGenMathCalc : Internal error, could not evaluate all operands.');
         End;
+        Zwischenliste[j]^.Left := Zwischenliste[j - 1];
+        Zwischenliste[j]^.Right := Zwischenliste[j + 1];
+        Zwischenliste[j]^.alreadyParsed := True;
         Zwischenliste[j - 1] := Zwischenliste[j];
         For k := j To high(Zwischenliste) - 2 Do
           Zwischenliste[k] := Zwischenliste[k + 2];
@@ -1030,7 +1096,6 @@ Begin
 {$ELSE}
         If j = high(Zwischenliste) Then
           Raise Exception.Create('Error invalid formula.');
-        Zwischenliste[j]^.Right := Zwischenliste[j + 1];
 
         If Not zwischenliste[j + 1]^.alreadyParsed Then Begin
           // Todo : Das hier ist ein selbstgemachtes Problem und sollte bereinigt werden !!
@@ -1039,24 +1104,23 @@ Begin
            *)
           Raise Exception.create('TGenMathCalc : Internal error, could not evaluate all operands.');
         End;
+        Zwischenliste[j]^.Right := Zwischenliste[j + 1];
         Zwischenliste[j]^.alreadyParsed := True;
         For k := j + 1 To high(Zwischenliste) - 1 Do
           Zwischenliste[k] := Zwischenliste[k + 1];
 {$ENDIF}
         setlength(Zwischenliste, high(Zwischenliste));
+        // Ein stärker bindender Operator Links davon hat evtl. auf dieses Ergebnis gewartet
+        If (j > 0) And Not Zwischenliste[j - 1]^.alreadyParsed Then i := 0;
       End;
       j := PosP(i, Zwischenliste);
     End;
+    inc(i);
   End;
-  dec(fRecDepth);
   (*
-   * Wenn diese AV kommt, dann kann das z.B. Daran liegen, dass
-   * ein UNärer Operator einen anderen Unären Operator gefressen hat, dieser
-   * aber selbst noch nichts gefressen hat.
-   * z.B. "- sin 1"
-   *  hier muss die Bindungsstärke von - kleiner, der von sin sein !!
-   * Allerdings kommt dann immer noch der Fehler wenn man schreibt
-   *    "- sin - 1", hingegen "- sin (-1)" wird richtig aufgelöst
+   * Wenn diese Exception kommt, dann ist die Formel ungültig, z.B. "1 2" oder "2 * / 3".
+   * Unäre Operatoren vor anderen Unären Operatoren ("- sin - 1") werden, unabhängig
+   * von ihrer Bindungsstärke, immer von Rechts nach Links aufgelöst.
    *)
   If high(zwischenliste) <> 0 Then Begin
     Raise exception.create('TGenMathCalc : Internal error, could not evaluate all operands.');

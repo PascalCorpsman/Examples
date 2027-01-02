@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uradialtreemenu.pas                                             22.11.2026 *)
 (*                                                                            *)
-(* Version     : 0.02                                                         *)
+(* Version     : 0.03                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -39,6 +39,8 @@
 (*                                                                            *)
 (* History     : 0.01 - initial version                                       *)
 (*               0.02 - Add opional Hover Event                               *)
+(*               0.03 - FIX: GTK2 ignored the first click after a fast opening*)
+(*                           click                                            *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -132,7 +134,7 @@ Uses
   LazGLib2, LazGObject2, LazGdkPixbuf2
 {$ENDIF}
 {$IFDEF LCLGTK2}
-  , Gtk2, Gdk2, Gtk2Proc
+  , Gtk2, Gdk2, Gtk2Proc, Gtk2Globals
 {$ENDIF}
   ;
 
@@ -1186,6 +1188,10 @@ Procedure TRadialMenuForm.WindowShown(Sender: TObject);
 Begin
 {$IFNDEF LCLGTK2}
   ActivePopupMenu := TRadialTreeMenu(Owner);
+{$ELSE}
+  // If the button is released before the popup is visible, the LCL misses the
+  // release and would ignore the next press.
+  LastMouse.Down := False;
 {$ENDIF}
 {$IFDEF LCLGTK3}
   ApplyInputShape;

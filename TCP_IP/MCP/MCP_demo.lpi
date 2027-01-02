@@ -19,7 +19,7 @@
           </Target>
           <SearchPaths>
             <IncludeFiles Value="$(ProjOutDir)"/>
-            <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse;..;../../DatenSteuerung"/>
+            <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse;..;../../DatenSteuerung;../../data_control"/>
             <UnitOutputDirectory Value="lib/$(TargetCPU)-$(TargetOS)"/>
           </SearchPaths>
           <Parsing>
@@ -110,7 +110,7 @@
     </Target>
     <SearchPaths>
       <IncludeFiles Value="$(ProjOutDir)"/>
-      <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse;..;../../DatenSteuerung"/>
+      <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse;..;../../DatenSteuerung;../../data_control"/>
       <UnitOutputDirectory Value="lib/$(TargetCPU)-$(TargetOS)"/>
     </SearchPaths>
     <Linking>

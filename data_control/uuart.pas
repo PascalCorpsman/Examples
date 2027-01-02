@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uuart.pas                                                       01.02.2021 *)
 (*                                                                            *)
-(* Version     : 0.04                                                         *)
+(* Version     : 0.05                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -26,6 +26,8 @@
 (*               0.02 - do not kill uart connection on a error                *)
 (*               0.03 - Add: "Purge"                                          *)
 (*               0.04 - FIX crash when disconnect before connect              *)
+(*               0.05 - FIX: last received bytes were not delivered until     *)
+(*                      new data arrived, Connect was not thread safe         *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -325,41 +327,45 @@ Begin
 End;
 
 Function TUart.Connect(aPort: String; aBaudrate, aBits: Integer; aParity: Char; aStop: Integer; asoftflow, ahardflow: boolean): Boolean;
+Var
+  Com: TBlockSerial; // fCom is used by the thread, so it is not set until the connection is usable
 Begin
   result := Not IsConnected;
   If Not result Then exit;
-  fCom := TBlockSerial.Create;
+  Com := TBlockSerial.Create;
 {$IFDEF Windows}
-  fCom.SizeRecvBuffer := freceivebuffer;
+  Com.SizeRecvBuffer := freceivebuffer;
 {$ENDIF}
-  fCom.Connect(aPort);
+  Com.Connect(aPort);
   sleep(100);
-  If fCom.LastError <> 0 Then Begin
+  If Com.LastError <> 0 Then Begin
 {$IFDEF UseLCL}
-    showmessage('Error, could not connect to device error number : ' + ErrorCodeToString(fCom.LastError));
+    showmessage('Error, could not connect to device error number : ' + ErrorCodeToString(Com.LastError));
 {$ENDIF}
 {$IFDEF UseConsole}
-    writeln('Error, could not connect to device error number : ' + ErrorCodeToString(fCom.LastError));
+    writeln('Error, could not connect to device error number : ' + ErrorCodeToString(Com.LastError));
 {$ENDIF}
-    fCom.Free;
-    fcom := Nil;
+    fLastError := Com.LastError;
+    Com.Free;
     result := false;
     exit;
   End;
-  fCom.Config(aBaudrate, aBits, aParity, aStop, asoftflow, ahardflow);
+  Com.Config(aBaudrate, aBits, aParity, aStop, asoftflow, ahardflow);
   sleep(100);
-  If fCom.LastError <> 0 Then Begin
+  If Com.LastError <> 0 Then Begin
 {$IFDEF UseLCL}
-    showmessage('Error, could not config device error number : ' + ErrorCodeToString(fCom.LastError));
+    showmessage('Error, could not config device error number : ' + ErrorCodeToString(Com.LastError));
 {$ENDIF}
 {$IFDEF UseConsole}
-    writeln('Error, could not config device error number : ' + ErrorCodeToString(fCom.LastError));
+    writeln('Error, could not config device error number : ' + ErrorCodeToString(Com.LastError));
 {$ENDIF}
-    fCom.Free;
-    fcom := Nil;
+    fLastError := Com.LastError;
+    Com.Free;
     result := false;
     exit;
   End;
+  fLastError := sOK;
+  fCom := Com;
   result := true;
 End;
 
@@ -413,7 +419,7 @@ Procedure TUart.Execute;
 
 Var
   bt: TBytes;
-  i: integer;
+  i, cnt: integer;
 Begin
   Init();
   fIsRunning := true;
@@ -438,13 +444,18 @@ Begin
           If CheckComState(false) Then break;
         End;
       End;
-      If assigned(fcom) And (fCom.WaitingData <> 0) Then Begin
-        setlength(bt, fCom.WaitingData);
-        For i := 0 To high(bt) Do Begin
+      // RecvByte buffers everything that is available, WaitingDataEx also counts the bytes in this buffer
+      cnt := fCom.WaitingDataEx;
+      If cnt > 0 Then Begin
+        setlength(bt, cnt);
+        For i := 0 To cnt - 1 Do Begin
           bt[i] := fcom.RecvByte(0);
-          If CheckComState(false) Then break;
+          If CheckComState(false) Then Begin
+            setlength(bt, i); // Only take over the valid bytes
+            break;
+          End;
         End;
-        If assigned(fcom) Then Begin
+        If length(bt) > 0 Then Begin
           freceived.Push(bt);
         End;
       End;

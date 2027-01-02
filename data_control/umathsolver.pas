@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* umathsolver.pas                                                 ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.11                                                         *)
+(* Version     : 0.12                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -41,6 +41,13 @@
 (*               0.09 - a^b für a < 0 und b ganzzahlig                        *)
 (*               0.10 - rnd / random function                                 *)
 (*               0.11 - Optional without MP                                   *)
+(*               0.12 - FIX: decimal places have been lost if a formula had   *)
+(*                      trunc, floor, ceil, round, rnd or a comparison in it  *)
+(*                      FIX: floor and ceil for negative numbers              *)
+(*                      FIX: >> of integers is an integer                     *)
+(*                      FIX: Division by 0, ln(<=0) and missing brackets      *)
+(*                      are now errors ("could not evaluate.")                *)
+(*                      FIX: Hex and binary format for negative numbers       *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -72,7 +79,7 @@ Unit umathsolver;
  *      tan        = Tangens
  *      +          = Positive Zahl
  *      -          = Negative Zahl
- *      trunc      = Die nächst kleinere Integer Zahl
+ *      trunc      = Schneidet die Nachkommastellen ab
  *      floor      = Die nächst kleinere Integer Zahl
  *      ceil       = Die nächst größere Integer Zahl
  *      round      = Rundet zur nächsten Integer Zahl
@@ -336,14 +343,22 @@ Begin
   result := NewValue(Int(PNativeFloat(v1)^));
 End;
 
+Function Floor_Float(v1: Pointer): Pointer;
+Var
+  Value: Extended;
+Begin
+  Value := PNativeFloat(v1)^;
+  Result_is_Float := false;
+  result := NewValue(Int(Value) - Ord(Frac(Value) < 0));
+End;
+
 Function Ceil_Float(v1: Pointer): Pointer;
 Var
   Value: Extended;
 Begin
   Value := PNativeFloat(v1)^;
-  // Match the MP backend: increment the truncated value for any fraction.
   Result_is_Float := false;
-  result := NewValue(Int(Value) + Ord(Frac(Value) <> 0));
+  result := NewValue(Int(Value) + Ord(Frac(Value) > 0));
 End;
 
 Function Round_Float(v1: Pointer): Pointer;
@@ -363,7 +378,7 @@ Var
   Value: Extended;
 Begin
   Value := Random * PNativeFloat(v1)^;
-  If Not Result_is_Float Then Value := Int(Value);
+  If Frac(PNativeFloat(v1)^) = 0 Then Value := Int(Value);
   Result_is_Float := false;
   result := NewValue(Value);
 End;
@@ -374,8 +389,12 @@ Begin
 End;
 
 Function shift_right_Float(v1, v2: Pointer): Pointer;
+Var
+  Value: Extended;
 Begin
-  result := NewValue(PNativeFloat(v1)^ / Power(2.0, PNativeFloat(v2)^));
+  Value := PNativeFloat(v1)^ / Power(2.0, PNativeFloat(v2)^);
+  If Frac(PNativeFloat(v1)^) = 0 Then Value := Int(Value); // Bei Integer Zahlen fallen die Bits rechts raus
+  result := NewValue(Value);
 End;
 
 Function sub_Float(v1, v2: Pointer): Pointer;
@@ -418,14 +437,14 @@ End;
 
 Function div_Float(v1, v2: Pointer): Pointer;
 Begin
-  If PNativeFloat(v2)^ = 0 Then exit(NewValue(0));
+  If PNativeFloat(v2)^ = 0 Then exit(NewValue(NaN)); // Fehler
   Result_is_Float := true;
   result := NewValue(PNativeFloat(v1)^ / PNativeFloat(v2)^);
 End;
 
 Function mod_Float(v1, v2: Pointer): Pointer;
 Begin
-  If PNativeFloat(v2)^ = 0 Then exit(NewValue(0));
+  If PNativeFloat(v2)^ = 0 Then exit(NewValue(NaN)); // Fehler
   result := NewValue(FMod(PNativeFloat(v1)^, PNativeFloat(v2)^));
 End;
 
@@ -450,7 +469,7 @@ End;
 Function Ln_Float(v1: Pointer): Pointer;
 Begin
   Result_is_Float := true;
-  If PNativeFloat(v1)^ <= 0 Then exit(NewValue(0));
+  If PNativeFloat(v1)^ <= 0 Then exit(NewValue(NaN)); // Fehler
   result := NewValue(Ln(PNativeFloat(v1)^));
 End;
 
@@ -459,7 +478,7 @@ Const
   Int64Limit = 9223372036854775808.0;
   DecimalDigits = 15 + 3 * Ord(SizeOf(Extended) > SizeOf(Double));
 Begin
-  If Result_is_Float Then Begin
+  If Result_is_Float Or (Frac(Value) <> 0) Then Begin
     result := FloatToStrF(Value, ffGeneral, DecimalDigits, 0, NativeFormat);
   End
   Else Begin
@@ -471,6 +490,16 @@ Begin
   End;
 End;
 {$ELSE}
+
+Function IsInteger(Value: Pointer): Boolean;
+Var
+  tmp: mp_float;
+Begin
+  mpf_init(tmp);
+  mpf_frac(pmp_float(Value)^, tmp);
+  result := mpf_is0(tmp);
+  mpf_clear(tmp);
+End;
 
 Function OnCreate(Value: String): Pointer;
 Var
@@ -724,23 +753,38 @@ Begin
   Result_is_Float := false;
 End;
 
-Function Ceil_Float(v1: Pointer): Pointer;
+Function Floor_Float(v1: Pointer): Pointer;
 Var
   res: pmp_float;
-  tmpf: mp_float;
   tmp: mp_int;
 Begin
   new(res);
   mp_init(tmp);
-  mpf_init2(res^, tmpf);
+  mpf_init(res^);
   mpf_trunc(pmp_float(v1)^, tmp);
-  (* Wenn die Quellzahl bereits eine Integer Zahl ist, dann darf nichts passieren *)
-  mpf_frac(pmp_float(v1)^, tmpf);
-  If Not mpf_is0(tmpf) Then Begin
+  If s_mpf_is_neg(pmp_float(v1)^) And (Not IsInteger(v1)) Then Begin
+    mp_sub_int(tmp, 1, tmp);
+  End;
+  mpf_set_mpi(res^, tmp);
+  mp_clear(tmp);
+  result := res;
+  Result_is_Float := false;
+End;
+
+Function Ceil_Float(v1: Pointer): Pointer;
+Var
+  res: pmp_float;
+  tmp: mp_int;
+Begin
+  new(res);
+  mp_init(tmp);
+  mpf_init(res^);
+  mpf_trunc(pmp_float(v1)^, tmp);
+  (* Wenn die Quellzahl bereits eine Integer Zahl oder negativ ist, dann darf nichts passieren *)
+  If (Not s_mpf_is_neg(pmp_float(v1)^)) And (Not IsInteger(v1)) Then Begin
     mp_add_int(tmp, 1, tmp);
   End;
   mpf_set_mpi(res^, tmp);
-  mpf_clear(tmpf);
   mp_clear(tmp);
   result := res;
   Result_is_Float := false;
@@ -770,7 +814,7 @@ Begin
   mpf_init(res^);
   mpf_random(res^);
   mpf_mul(res^, pmp_float(v1)^, res^);
-  If Not Result_is_Float Then Begin
+  If IsInteger(v1) Then Begin
     mp_init(tmp);
     mpf_trunc(res^, tmp);
     mpf_set_mpi(res^, tmp);
@@ -807,6 +851,9 @@ Begin
   mpf_expt(mull, pmp_float(v2)^, mull);
   mpf_div(pmp_float(v1)^, mull, res^);
   mpf_clear(mull);
+  If IsInteger(v1) Then Begin // Bei Integer Zahlen fallen die Bits rechts raus
+    mpf_int(res^, res^);
+  End;
   result := res;
 End;
 
@@ -876,6 +923,7 @@ Begin
   End
   Else Begin
     mpf_set0(res^);
+    set_mp_error(MP_RANGE);
   End;
   result := res;
 End;
@@ -896,12 +944,13 @@ Begin
     mpf_trunc(a, ai);
     mpf_mul_mpi(pmp_float(v2)^, ai, b);
     mpf_sub(pmp_float(v1)^, b, res^);
-    mpf_clear2(a, b);
-    mp_clear(ai);
   End
   Else Begin
     mpf_set0(res^);
+    set_mp_error(MP_RANGE);
   End;
+  mpf_clear2(a, b);
+  mp_clear(ai);
   // Result_is_Float := false; 5.5 mod 3 = 2.5 => Float auch möglich !
   result := res;
 End;
@@ -987,6 +1036,7 @@ Begin
   End
   Else Begin
     mpf_set0(res^);
+    set_mp_error(MP_RANGE);
   End;
   mpf_clear(tmp);
   result := res;
@@ -1016,7 +1066,8 @@ Function EvalString(Value: String; DetailedIntFormats: Boolean): String;
       End;
     End
     Else Begin
-      While (length(result) > 1) And (result[1] = 'F') Do Begin
+      // Führende Fs löschen, das höchste Bit muss dabei gesetzt bleiben sonst ist es keine Negative Zahl mehr
+      While (length(result) > 1) And (result[1] = 'F') And (result[2] >= '8') Do Begin
         delete(result, 1, 1);
       End;
       // Ausrichten an Byte, Word, Int, Int64 Grenzen
@@ -1098,8 +1149,6 @@ Begin
 {$IFDEF USE_MATH_PAS_INSTEAD_OF_MP}
           resstring := FormatNativeResult(PNativeFloat(res)^);
 {$ELSE}
-          If Not Result_is_Float Then
-            mpf_int(pmp_float(res)^, pmp_float(res)^);
           resstring := mpf_adecimal_alt(pmp_float(res)^, 40);
 {$ENDIF}
           If Not Result_is_Float And DetailedIntFormats And TryStrToInt64(resstring, i64) Then
@@ -1107,7 +1156,9 @@ Begin
         Finally
           If Not bool Then OnFree(res);
         End;
-      End;
+      End
+      Else If trim(Value) <> '' Then
+        exit; // Die Klammern passen nicht zusammen
     Finally
       calc.FreeCalcTree(tree);
     End;
@@ -1186,7 +1237,7 @@ Initialization
   calc.AddUnOP('tanh', @Tanh_float);
   calc.AddUnOP('+', @Add_Floatu);
   calc.AddUnOP('-', @Sub_Floatu);
-  calc.AddUnOP('floor', @trunc_Float);
+  calc.AddUnOP('floor', @Floor_Float);
   calc.AddUnOP('trunc', @trunc_Float);
   calc.AddUnOP('ceil', @Ceil_Float);
   calc.AddUnOP('round', @Round_Float);

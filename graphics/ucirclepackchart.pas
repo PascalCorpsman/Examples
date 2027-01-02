@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uCirclePackChart                                                08.08.2023 *)
 (*                                                                            *)
-(* Version     : 0.03                                                         *)
+(* Version     : 0.04                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -28,6 +28,10 @@
 (*               0.02 - Add: NeedReEvaluation                                 *)
 (*                      FIX: OnAfterPaint missing, Memleak                    *)
 (*               0.03 - switch value from integer to single                   *)
+(*               0.04 - FIX: AV after deleting the last circle                *)
+(*                      FIX: scaling for values < 1, > 10^9 and = 0           *)
+(*                      FIX: circles with tiny values overlapped              *)
+(*                      FIX: Changed was never set                            *)
 (*                                                                            *)
 (******************************************************************************)
 Unit ucirclepackchart;
@@ -258,6 +262,7 @@ Begin
     i := i^.Next;
     FreeUserData(j);
     Dispose(j);
+    fChanged := true;
   End;
   FCircleCount := 0;
   fFirstCircle := Nil;
@@ -298,6 +303,7 @@ Begin
     End;
     AddCircle(c);
   End;
+  fChanged := false;
   result := true;
 End;
 
@@ -349,6 +355,7 @@ Begin
     // TODO: Include more fields..
     i := i^.Next;
   End;
+  fChanged := false;
   result := true;
 End;
 
@@ -387,6 +394,7 @@ Begin
   End;
   inc(FCircleCount);
   fNeedRecalculation := true;
+  fChanged := true;
   result := true;
 End;
 
@@ -428,6 +436,7 @@ Begin
       End;
     End;
   End;
+  If result Then fChanged := true;
 End;
 
 Procedure TPackedCircleChart.ReCalculateIfNeeded;
@@ -486,7 +495,7 @@ Procedure TPackedCircleChart.CalcCirclesPositionsFromValue;
     dx := b^.Center.x - a^.Center.x;
     dy := b^.Center.y - a^.Center.y;
     dr := abs(a^.Value) + abs(b^.Value);
-    If (sqr(dr) - epsilon > sqr(dx) + sqr(dy)) Then // overlap is bigger than epsilon
+    If (sqr(dr) - epsilon * min(1, sqr(dr)) > sqr(dx) + sqr(dy)) Then // overlap is bigger than epsilon
       result := true
     Else
       result := false;
@@ -525,8 +534,10 @@ Begin
   a := fFirstCircle;
   b := Nil;
   c := Nil;
+  If Not assigned(a) Then exit; // The last circle was deleted
 
   a^.center.x := -1 * abs(a^.Value);
+  a^.center.y := 0;
   bound(a);
 
   (* Create second circle. *)
@@ -638,8 +649,7 @@ End;
 
 Procedure TPackedCircleChart.ScaleCirclesPositionsToClientRect;
 Var
-  DimX, Dimy: Integer;
-  maxx, maxy, minx, miny, cx, cy, aScalex, aScaley, aScale: Single;
+  DimX, Dimy, maxx, maxy, minx, miny, cx, cy, aScalex, aScaley, aScale: Single;
   i: PCircle;
 Begin
   If Not assigned(fFirstCircle) Then exit;
@@ -648,15 +658,18 @@ Begin
   minx := fbb_bottomleft.x;
   miny := fbb_bottomleft.y;
   // The Unscaled dimension
-  DimX := ceil(maxx - minx);
-  Dimy := ceil(maxy - miny);
+  DimX := maxx - minx;
+  Dimy := maxy - miny;
   // The unscaled Center
   cx := (maxx + minx) / 2;
   cy := (maxy + miny) / 2;
   // All Radii and positions need now to be scaled in that way, that dimx and dimy will fit width / height
-  aScalex := Width / (DimX);
-  aScaley := Height / (Dimy);
-  aScale := min(ascalex, ascaley); // We use the same scaling in x- / y-Direction
+  aScale := 0; // If all circles have the value 0
+  If (DimX > 0) And (Dimy > 0) Then Begin
+    aScalex := Width / (DimX);
+    aScaley := Height / (Dimy);
+    aScale := min(ascalex, ascaley); // We use the same scaling in x- / y-Direction
+  End;
   cx := round(cx * aScale);
   cy := round(cy * aScale);
   i := fFirstCircle;
@@ -791,6 +804,7 @@ Var
 Begin
   ReCalculateIfNeeded();
   result := false;
+  aElement := Nil;
   i := fFirstCircle;
   While assigned(i) Do Begin
     dx := x - i^.ScaledCenter.x;
@@ -829,6 +843,7 @@ End;
 Procedure TPackedCircleChart.NeedReEvaluation;
 Begin
   fNeedRecalculation := true;
+  fChanged := true;
   Invalidate;
 End;
 

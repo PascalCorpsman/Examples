@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* uwave.pas                                                       ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.03                                                         *)
+(* Version     : 0.04                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -27,6 +27,13 @@
 (* History     : 0.01 - Initial version                                       *)
 (*               0.02 - Support "LIST", "id3 " Chunk                          *)
 (*               0.03 - Improve Info parsing and handling                     *)
+(*               0.04 - FIX: 8-Bit samples are unsigned (128 = silence)       *)
+(*                      FIX: clamp and round samples on save                  *)
+(*                      FIX: accept unknown chunks, bigger fmt chunks, damaged*)
+(*                           sizes and more than one entry in the Info list   *)
+(*                      FIX: memleak if loading or saving fails               *)
+(*                      ADD: Support for 24 and 32 Bit samples                *)
+(*                      ADD: Store Info                                       *)
 (*                                                                            *)
 (******************************************************************************)
 
@@ -60,7 +67,7 @@ Type
     SampleRate: uInt32; // Frequenz mit der das Wave abgetastet wurde, sollte [44100, 22050]
     ByteRate: uInt32; // = SampleRate * NumChannels * BitsPerSample/8
     BlockAlign: uInt16; // = NumChannels * BitsPerSample/8
-    BitsPerSample: uInt16; // Auflösung der Daten in Bit (16 oder 8)
+    BitsPerSample: uInt16; // Auflösung der Daten in Bit (8, 16, 24 oder 32)
   End;
 
   TInfo = Record
@@ -124,25 +131,33 @@ Type
     Function ReadCheckString(Const Stream: TStream; Data: String): Boolean; // Liest und Prüft ob Data als nächstes als Text im Stream steht.
     Procedure WriteString(Const Stream: TStream; Data: String); // Schreibt den String ohne Längeninformation in den Stream
 
-    Function ReadChunk(Const Stream: TStream; Var Suceed: Boolean): uint32;
+    Function ReadText(Const Stream: TStream; Count: Int64): String; // Liest maximal Count Zeichen, am Streamende entsprechend weniger
+    Procedure SkipBytes(Const Stream: TStream; Count: Int64); // Überliest Count Bytes (ohne Seek, damit das mit jedem Stream geht)
+
+    Function ReadChunk(Const Stream: TStream; Var Suceed: Boolean): Int64; // Liest den nächsten Chunk, Ergebnis = Anzahl der gelesenen Bytes, 0 = Ende des Streams
     Function LoadRIFFChunk(Const Stream: TStream): Boolean;
-    Function ReadFmtChunk(Const Stream: TStream; Var Suceed: Boolean): uint32; // Liest einen FormatChunk, unter der Annahme das die Prüfung auf 'fmt ' bereits erfolgreich war und gelesen wurde.
-    Function ReadDataChunk(Const Stream: TStream; Var Suceed: Boolean): uint32; // Liest einen DataChunk, unter der Annahme das die Prüfung auf 'data' bereits erfolgreich war und gelesen wurde, die gelesenen Daten werden an fRawData hinten an gehängt.
-    Function ReadListChunk(Const Stream: TStream; Var Suceed: Boolean): uint32; // Liest einen ListChunk, unter der Annahme das die Prüfung auf 'LIST' bereits erfolgreich war und gelesen wurde
-    Function Readid3Chunk(Const Stream: TStream; Var Suceed: Boolean): uint32; // Liest einen ID3Chunk, unter der Annahme das die Prüfung auf 'id3' bereits erfolgreich war und gelesen wurde
+    (*
+     * Die folgenden Routinen lesen den Inhalt eines Chunks, unter der Annahme das ID und ChunkSize bereits gelesen wurden.
+     * Ergebnis = Anzahl der davon gelesenen Bytes, den Rest überliest ReadChunk
+     *)
+    Function ReadFmtChunk(Const Stream: TStream; ChunkSize: uInt32; Var Suceed: Boolean): Int64;
+    Function ReadDataChunk(Const Stream: TStream; ChunkSize: uInt32; Var Suceed: Boolean): Int64; // Die gelesenen Daten werden an fRawData hinten an gehängt.
+    Function ReadListChunk(Const Stream: TStream; ChunkSize: uInt32): Int64;
 
     Procedure SaveRiFFChunk(Const Stream: TStream);
+    Function InfoChunkSize: uInt32; // Größe des kompletten Info Chunks, 0 wenn es keine Info gibt
     Procedure SaveInfoChunk(Const Stream: TStream);
     Procedure SaveFmtChunk(Const Stream: TStream);
     Procedure SaveDataChunk(Const Stream: TStream);
 
-    Function ReadSample(Const Stream: TStream): Single;
+    Function ReadSample(Const Stream: TStream; Out Value: Single): Boolean; // False, wenn der Stream zu Ende ist
     Procedure WriteSample(Const Stream: TStream; Value: Single);
 
     Procedure ClearRawData;
     Procedure ClearInfo;
+    Function InfoField(Const ID: String): PString; // Zeiger auf den Text in fInfo, Nil wenn die ID unbekannt ist
   public
-    Property Info: TInfo read fInfo write fInfo; // Aus dem Wave gelesene Info (wird beim Save aktuell nicht geschrieben..)
+    Property Info: TInfo read fInfo write fInfo; // Aus dem Wave gelesene Info, wird beim Save mit geschrieben
 
     Property ChannelCount: uint32 read GetChannelCount; // Anzahl der Kanäle (1 = Mono, 2 = Stereo, .. )
     Property SampleRate: uInt32 read GetSampleRate; // Frequenz in derer das Wave Vorliegt (= Samples Pro Sekunde)
@@ -183,6 +198,11 @@ Implementation
 
 Uses math;
 
+Const
+  InfoIDs: Array[0..21] Of String = (
+    'IARL', 'IART', 'ICMS', 'ICMT', 'ICOP', 'ICRD', 'ICRP', 'IDIM', 'IDPI', 'IENG', 'IGNR',
+    'IKEY', 'ILGT', 'IMED', 'INAM', 'IPLT', 'IPRD', 'ISBJ', 'ISFT', 'ISRC', 'ISRF', 'ITCH');
+
 { TWave }
 
 Constructor TWave.Create;
@@ -221,68 +241,96 @@ Begin
   End;
 End;
 
-Function TWave.ReadChunk(Const Stream: TStream; Var Suceed: Boolean): uint32;
+Function TWave.ReadText(Const Stream: TStream; Count: Int64): String;
 Var
-  SubChunkID: String;
+  buf: Array[0..1023] Of Char;
+  i, j: integer;
 Begin
-  result := 0;
-  Suceed := false;
-  SubChunkID := '';
-  Setlength(SubChunkID, 4);
-  stream.Read(SubChunkID[1], 4);
-  Case SubChunkID Of
-    'fmt ': Begin
-        result := ReadFmtChunk(Stream, Suceed) + 4; // Plus die Länge von 'fmt '
-      End;
-    'data': Begin
-        If ffmt.ID <> 'fmt ' Then exit; // Fehler Format wurde noch nicht gelesen
-        result := ReadDataChunk(Stream, Suceed) + 4; // Plus die Länge von 'data'
-      End;
-    'LIST': Begin
-        result := ReadListChunk(Stream, Suceed) + 4;
-      End;
-    'id3 ': Begin
-        result := Readid3Chunk(Stream, Suceed) + 4;
-      End
-  Else Begin
-      // Fehlerfall unbekannte Chunk id
-      result := 4; // 4 Bytes haben wir gelesen.
-      exit;
-    End;
+  // In Blöcken, damit eine defekte Größenangabe nicht beliebig viel Speicher anfordert.
+  result := '';
+  While Count > 0 Do Begin
+    i := Stream.Read(buf, min(Count, sizeof(buf)));
+    If i <= 0 Then exit;
+    j := length(result);
+    setlength(result, j + i);
+    move(buf, result[j + 1], i);
+    Count := Count - i;
   End;
 End;
 
-Function TWave.ReadFmtChunk(Const Stream: TStream; Var Suceed: Boolean): uint32;
+Procedure TWave.SkipBytes(Const Stream: TStream; Count: Int64);
 Var
-  s: uInt32;
+  buf: Array[0..1023] Of Byte;
+  i: integer;
+Begin
+  While Count > 0 Do Begin
+    i := Stream.Read(buf, min(Count, sizeof(buf)));
+    If i <= 0 Then exit;
+    Count := Count - i;
+  End;
+End;
+
+Function TWave.ReadChunk(Const Stream: TStream; Var Suceed: Boolean): Int64;
+Var
+  SubChunkID: String;
+  ChunkSize: uInt32;
+  Used: Int64;
+Begin
+  result := 0;
+  SubChunkID := ReadText(Stream, 4);
+  ChunkSize := 0;
+  If (length(SubChunkID) <> 4) Or
+    (Stream.Read(ChunkSize, sizeof(ChunkSize)) <> sizeof(ChunkSize)) Then exit; // Ende des Streams
+  Used := 0;
+  Case SubChunkID Of
+    'fmt ': Used := ReadFmtChunk(Stream, ChunkSize, Suceed);
+    'data': Used := ReadDataChunk(Stream, ChunkSize, Suceed);
+    'LIST': Used := ReadListChunk(Stream, ChunkSize);
+    // Alles andere (z.B. 'fact', 'bext' oder 'id3 ', siehe https://de.wikipedia.org/wiki/ID3-Tag) wird nur überlesen
+  End;
+  result := Int64(ChunkSize) + (ChunkSize And 1); // Chunks mit ungerader Länge haben ein Füllbyte
+  SkipBytes(Stream, result - Used);
+  result := result + 8; // SubChunkID + ChunkSize
+End;
+
+Function TWave.ReadFmtChunk(Const Stream: TStream; ChunkSize: uInt32;
+  Var Suceed: Boolean): Int64;
 Begin
   result := 0;
   Suceed := false;
-  ffmt.ID := 'fmt ';
-  // Anzahl der Nachfolgenden Bytes, welche den Format Chunk Spezifizieren das sind immer 16 !
-  s := 0;
-  stream.Read(s, sizeof(s));
-  If s <> 16 Then exit;
+  If ffmt.ID <> '' Then exit; // Es darf nur einen Format Chunk geben
+  // Mindestens 16 Bytes, manche Programme schreiben 18 oder 40, die weiteren werden nicht benötigt
+  If ChunkSize < 16 Then exit;
   // das Format, wir unterstützen nur 1 = Uncompressed
   ffmt.AudioFormat := 2; //-- init mit Ungültig
+  ffmt.NumChannels := 0;
+  ffmt.BitsPerSample := 0;
   stream.Read(ffmt.AudioFormat, sizeof(ffmt.AudioFormat));
-  If ffmt.AudioFormat <> 1 Then exit;
   stream.Read(ffmt.NumChannels, sizeof(ffmt.NumChannels));
   stream.Read(ffmt.SampleRate, sizeof(ffmt.SampleRate));
   stream.Read(ffmt.ByteRate, sizeof(ffmt.ByteRate));
   stream.Read(ffmt.BlockAlign, sizeof(ffmt.BlockAlign));
   stream.Read(ffmt.BitsPerSample, sizeof(ffmt.BitsPerSample));
+  result := 16;
+  If (ffmt.AudioFormat = $FFFE) And (ChunkSize >= 40) Then Begin
+    // WAVE_FORMAT_EXTENSIBLE, das eigentliche Format sind die ersten 2 Byte der GUID am Ende
+    SkipBytes(Stream, 8);
+    stream.Read(ffmt.AudioFormat, sizeof(ffmt.AudioFormat));
+    result := 26;
+  End;
+  If ffmt.AudioFormat <> 1 Then exit;
   (*
    * Wenn die Bedingungen schon bekannt sind können wir sie auch prüfen *g*
    *)
-  If ffmt.BitsPerSample Mod 8 <> 0 Then exit;
+  If ffmt.NumChannels = 0 Then exit;
+  If Not (ffmt.BitsPerSample In [8, 16, 24, 32]) Then exit;
   If ffmt.ByteRate <> (ffmt.SampleRate * ffmt.NumChannels * (ffmt.BitsPerSample Div 8)) Then exit;
   If ffmt.BlockAlign <> (ffmt.NumChannels * (ffmt.BitsPerSample Div 8)) Then exit;
   (*
    * Alles I.O. Dann geben wir das auch Raus
    *)
   Suceed := true;
-  result := 24; // Es wurden 16 + 4(=Chunksize) Byte gelesen
+  ffmt.ID := 'fmt ';
   setlength(fRawData, ffmt.NumChannels); // Wir reservieren für die n Kanäle die Einstiegspointer
 End;
 
@@ -314,218 +362,144 @@ Begin
       WriteSample(Stream, fRawData[j, i]);
     End;
   End;
+  If odd(s) Then WriteString(Stream, #0); // Füllbyte
 End;
 
-Function TWave.ReadDataChunk(Const Stream: TStream; Var Suceed: Boolean
-  ): uint32;
+Function TWave.ReadDataChunk(Const Stream: TStream; ChunkSize: uInt32;
+  Var Suceed: Boolean): Int64;
 Var
-  ocnt, cnt, ChunkSize: uInt32;
-  i, j: integer;
+  cnt, i, Size: Int64;
+  j: integer;
+  Value: Single;
 Begin
   result := 0;
-  Suceed := false;
-  // Auslesen wieviele Datensätze es gibt
-  ChunkSize := 0;
-  Stream.Read(ChunkSize, sizeof(ChunkSize));
-  If ChunkSize = 0 Then exit;
-  // berechnen der Anzahl der Datenpunkte die in diesem Chunk gelesen werden
-  cnt := ChunkSize Div (ffmt.NumChannels * (ffmt.BitsPerSample Div 8));
-  // Erweitern des Speicherbereiches und init von ocnt
-  For i := 0 To ffmt.NumChannels - 1 Do Begin
-    ocnt := length(fRawData[i]);
-    setlength(fRawData[i], ocnt + cnt);
+  If ffmt.ID = '' Then Begin // Fehler Format wurde noch nicht gelesen
+    Suceed := false;
+    exit;
   End;
+  // berechnen der Anzahl der Datenpunkte die nach diesem Chunk vorhanden sind
+  i := length(fRawData[0]);
+  cnt := i + ChunkSize Div ffmt.BlockAlign;
   // Auslesen der SampleDaten und entsprechend der Kanäle aufteilen
-  For i := 0 To cnt - 1 Do Begin
-    For j := 0 To ffmt.NumChannels - 1 Do Begin
-      fRawData[j, ocnt + i] := ReadSample(Stream);
-    End;
-  End;
-  Suceed := true;
-  result := ChunkSize + 4; // es wurden ChunkSize + 4(=Chunksize) Byte gelesen
-End;
-
-Function TWave.ReadListChunk(Const Stream: TStream; Var Suceed: Boolean
-  ): uint32;
-Var
-  aInfoId, aTypeID: String;
-  aInfoIDSize, aSize: UInt32;
-Begin
-  // https://www.daubnet.com/en/file-format-riff -> Der Parser hier ist Falsch, sobald der Info Teil mehr wie 1 teil hat, tut das nicht mehr..
-  result := 8;
-  aSize := 0;
-  Stream.Read(aSize, SizeOf(aSize));
-  aTypeID := '';
-  setlength(aTypeID, 4);
-  Stream.Read(aTypeID[1], 4);
-  Case aTypeID Of
-    'INFO': Begin
-        aInfoId := '';
-        setlength(aInfoId, 4);
-        stream.Read(aInfoId[1], 4);
-        aInfoIDSize := 0;
-        stream.Read(aInfoIDSize, sizeof(aInfoIDSize));
-        result := result + 8;
-        Case aInfoId Of
-          'IARL': Begin
-              setlength(fInfo.IARL, aInfoIDSize);
-              Stream.Read(fInfo.IARL[1], aInfoIDSize);
-            End;
-          'IART': Begin
-              setlength(fInfo.IART, aInfoIDSize);
-              Stream.Read(fInfo.IART[1], aInfoIDSize);
-            End;
-          'ICMS': Begin
-              setlength(fInfo.ICMS, aInfoIDSize);
-              Stream.Read(fInfo.ICMS[1], aInfoIDSize);
-            End;
-          'ICMT': Begin
-              setlength(fInfo.ICMT, aInfoIDSize);
-              Stream.Read(fInfo.ICMT[1], aInfoIDSize);
-            End;
-          'ICOP': Begin
-              setlength(fInfo.ICOP, aInfoIDSize);
-              Stream.Read(fInfo.ICOP[1], aInfoIDSize);
-            End;
-          'ICRD': Begin
-              setlength(fInfo.ICRD, aInfoIDSize);
-              Stream.Read(fInfo.ICRD[1], aInfoIDSize);
-            End;
-          'ICRP': Begin
-              setlength(fInfo.ICRP, aInfoIDSize);
-              Stream.Read(fInfo.ICRP[1], aInfoIDSize);
-            End;
-          'IDIM': Begin
-              setlength(fInfo.IDIM, aInfoIDSize);
-              Stream.Read(fInfo.IDIM[1], aInfoIDSize);
-            End;
-          'IDPI': Begin
-              setlength(fInfo.IDPI, aInfoIDSize);
-              Stream.Read(fInfo.IDPI[1], aInfoIDSize);
-            End;
-          'IENG': Begin
-              setlength(fInfo.IENG, aInfoIDSize);
-              Stream.Read(fInfo.IENG[1], aInfoIDSize);
-            End;
-          'IGNR': Begin
-              setlength(fInfo.IGNR, aInfoIDSize);
-              Stream.Read(fInfo.IGNR[1], aInfoIDSize);
-            End;
-          'IKEY': Begin
-              setlength(fInfo.IKEY, aInfoIDSize);
-              Stream.Read(fInfo.IKEY[1], aInfoIDSize);
-            End;
-          'ILGT': Begin
-              setlength(fInfo.ILGT, aInfoIDSize);
-              Stream.Read(fInfo.ILGT[1], aInfoIDSize);
-            End;
-          'IMED': Begin
-              setlength(fInfo.IMED, aInfoIDSize);
-              Stream.Read(fInfo.IMED[1], aInfoIDSize);
-            End;
-          'INAM': Begin
-              setlength(fInfo.INAM, aInfoIDSize);
-              Stream.Read(fInfo.INAM[1], aInfoIDSize);
-            End;
-          'IPLT': Begin
-              setlength(fInfo.IPLT, aInfoIDSize);
-              Stream.Read(fInfo.IPLT[1], aInfoIDSize);
-            End;
-          'IPRD': Begin
-              setlength(fInfo.IPRD, aInfoIDSize);
-              Stream.Read(fInfo.IPRD[1], aInfoIDSize);
-            End;
-          'ISBJ': Begin
-              setlength(fInfo.ISBJ, aInfoIDSize);
-              Stream.Read(fInfo.ISBJ[1], aInfoIDSize);
-            End;
-          'ISFT': Begin
-              setlength(fInfo.ISFT, aInfoIDSize);
-              Stream.Read(fInfo.ISFT[1], aInfoIDSize);
-            End;
-          'ISRC': Begin
-              setlength(fInfo.ISRC, aInfoIDSize);
-              Stream.Read(fInfo.ISRC[1], aInfoIDSize);
-            End;
-          'ISRF': Begin
-              setlength(fInfo.ISRF, aInfoIDSize);
-              Stream.Read(fInfo.ISRF[1], aInfoIDSize);
-            End;
-          'ITCH': Begin
-              setlength(fInfo.ITCH, aInfoIDSize);
-              Stream.Read(fInfo.ITCH[1], aInfoIDSize);
-            End;
-        Else Begin
-            Raise exception.Create('TWave.ReadListChunk, Error: unknown aInfoId: ' + aInfoId);
-          End;
-        End;
+  Size := i;
+  While i < cnt Do Begin
+    If i >= Size Then Begin
+      // Der Speicher wächst mit den gelesenen Daten, da ChunkSize bei defekten Dateien größer als die Datei sein kann.
+      Size := min(cnt, 2 * Size + 65536);
+      For j := 0 To high(fRawData) Do Begin
+        setlength(fRawData[j], Size);
       End;
-  Else Begin
-      Raise exception.Create('TWave.ReadListChunk, Error: unknown type id: ' + aTypeID);
+    End;
+    For j := 0 To high(fRawData) Do Begin
+      If Not ReadSample(Stream, Value) Then cnt := i; // Datei zu kurz -> nur die vollständigen Datenpunkte übernehmen
+      fRawData[j, i] := Value;
+    End;
+    If i < cnt Then Begin
+      i := i + 1;
+      result := result + ffmt.BlockAlign;
     End;
   End;
-  Suceed := true;
+  For j := 0 To high(fRawData) Do Begin
+    setlength(fRawData[j], cnt);
+  End;
 End;
 
-Function TWave.Readid3Chunk(Const Stream: TStream; Var Suceed: Boolean): uint32;
+Function TWave.ReadListChunk(Const Stream: TStream; ChunkSize: uInt32): Int64;
 Var
-  aSize: UInt32;
-  dummy: String;
+  aInfoId, aText: String;
+  aInfoIDSize: UInt32;
+  aSize: Int64;
+  p: PString;
 Begin
+  // https://www.daubnet.com/en/file-format-riff
   result := 0;
-  aSize := 0;
-  Stream.Read(aSize, sizeof(aSize));
-  result := aSize + 8; // +4 sind klar (wegen aSize), aber woher kommen die anderen 4 ?
-  // TODO: Das hier liest den Chunk einfach nur weg, cool wäre natürlich, wenn verstanden wäre was der Inhalt ist und dieser Zugreifbar wäre (siehe auch: https://de.wikipedia.org/wiki/ID3-Tag), wird also von .wav Dateien eigentlich nicht unterstützt
-  dummy := '';
-  setlength(dummy, aSize);
-  Stream.Read(dummy[1], aSize);
-  Suceed := true;
+  If ChunkSize < 4 Then exit;
+  result := 4;
+  If ReadText(Stream, 4) <> 'INFO' Then exit; // Andere Listen z.B. 'adtl' werden überlesen
+  While result + 8 <= ChunkSize Do Begin
+    aInfoId := ReadText(Stream, 4);
+    aInfoIDSize := 0;
+    If Stream.Read(aInfoIDSize, sizeof(aInfoIDSize)) <> sizeof(aInfoIDSize) Then exit;
+    result := result + 8;
+    aSize := min(aInfoIDSize, ChunkSize - result);
+    aText := ReadText(Stream, aSize);
+    result := result + aSize;
+    If odd(aSize) And (result < ChunkSize) Then Begin // Füllbyte
+      SkipBytes(Stream, 1);
+      result := result + 1;
+    End;
+    // Die Texte sind mit #0 abgeschlossen
+    If pos(#0, aText) <> 0 Then setlength(aText, pos(#0, aText) - 1);
+    p := InfoField(aInfoId);
+    If assigned(p) Then p^ := aText;
+  End;
 End;
 
-Function TWave.ReadSample(Const Stream: TStream): Single;
+Function TWave.ReadSample(Const Stream: TStream; Out Value: Single): Boolean;
 Var
   i8: uInt8;
   i16: Int16;
+  i32: Int32;
 Begin
   (*
    * Laden entsprechend der Bitrate und Konvertieren nach [-1 .. 1]
    *)
-  result := 0;
+  result := false;
+  Value := 0;
   Case ffmt.BitsPerSample Of
-    8: Begin
-        i8 := 0;
-        stream.Read(i8, sizeof(i8));
-        result := i8;
-        result := result / 127;
+    8: Begin // 8 Bit ist als einziges Format ohne Vorzeichen, die Null liegt bei 128
+        i8 := 128;
+        result := stream.Read(i8, sizeof(i8)) = sizeof(i8);
+        Value := (i8 - 128) / 127;
       End;
     16: Begin
         i16 := 0;
-        Stream.Read(i16, sizeof(i16));
-        result := i16;
-        result := result / 32767;
+        result := Stream.Read(i16, sizeof(i16)) = sizeof(i16);
+        Value := i16 / 32767;
+      End;
+    24: Begin
+        i32 := 0;
+        result := Stream.Read(i32, 3) = 3;
+        If i32 > $7FFFFF Then i32 := i32 - $1000000; // Vorzeichen
+        Value := i32 / $7FFFFF;
+      End;
+    32: Begin
+        i32 := 0;
+        result := Stream.Read(i32, sizeof(i32)) = sizeof(i32);
+        Value := i32 / high(int32);
       End;
   Else Begin
       Raise Exception.create('BitPerSample value ' + inttostr(ffmt.BitsPerSample) + ' not implemented.');
     End;
   End;
   // Clamp falls doch irgendwo Rundungsfehler sind.
-  result := max(-1.0, min(1.0, result));
+  Value := max(-1.0, min(1.0, Value));
 End;
 
 Procedure TWave.WriteSample(Const Stream: TStream; Value: Single);
 Var
-  i8: Int8;
+  i8: uInt8;
   i16: Int16;
+  i32: Int32;
+  d: Double;
 Begin
+  d := max(-1.0, min(1.0, Value)); // AddSample und AddMultipleSamples begrenzen die Werte nicht
   Case ffmt.BitsPerSample Of
     8: Begin
-        i8 := trunc(Value * 127);
+        i8 := round(d * 127) + 128;
         stream.Write(i8, sizeof(i8));
       End;
     16: Begin
-        i16 := trunc(Value * 32767);
+        i16 := round(d * 32767);
         stream.Write(i16, sizeof(i16));
+      End;
+    24: Begin
+        i32 := round(d * $7FFFFF);
+        stream.Write(i32, 3);
+      End;
+    32: Begin
+        i32 := round(d * high(int32));
+        stream.Write(i32, sizeof(i32));
       End;
   Else Begin
       Raise Exception.create('BitPerSample value ' + inttostr(ffmt.BitsPerSample) + ' not implemented.');
@@ -569,6 +543,35 @@ Begin
   finfo.ITCH := '';
 End;
 
+Function TWave.InfoField(Const ID: String): PString;
+Begin
+  result := Nil;
+  Case ID Of
+    'IARL': result := @fInfo.IARL;
+    'IART': result := @fInfo.IART;
+    'ICMS': result := @fInfo.ICMS;
+    'ICMT': result := @fInfo.ICMT;
+    'ICOP': result := @fInfo.ICOP;
+    'ICRD': result := @fInfo.ICRD;
+    'ICRP': result := @fInfo.ICRP;
+    'IDIM': result := @fInfo.IDIM;
+    'IDPI': result := @fInfo.IDPI;
+    'IENG': result := @fInfo.IENG;
+    'IGNR': result := @fInfo.IGNR;
+    'IKEY': result := @fInfo.IKEY;
+    'ILGT': result := @fInfo.ILGT;
+    'IMED': result := @fInfo.IMED;
+    'INAM': result := @fInfo.INAM;
+    'IPLT': result := @fInfo.IPLT;
+    'IPRD': result := @fInfo.IPRD;
+    'ISBJ': result := @fInfo.ISBJ;
+    'ISFT': result := @fInfo.ISFT;
+    'ISRC': result := @fInfo.ISRC;
+    'ISRF': result := @fInfo.ISRF;
+    'ITCH': result := @fInfo.ITCH;
+  End;
+End;
+
 Procedure TWave.SetSample(Channel, Index: integer; AValue: Single);
 Begin
   If (Channel >= 0) And (Channel <= high(fRawData)) And
@@ -585,6 +588,7 @@ Function TWave.LoadRIFFChunk(Const Stream: TStream): Boolean;
 Begin
   result := false;
   If Not ReadCheckString(Stream, 'RIFF') Then exit;
+  fRIFF.ChunkSize := 0;
   stream.Read(fRIFF.ChunkSize, sizeof(fRIFF.ChunkSize));
   If Not ReadCheckString(Stream, 'WAVE') Then exit;
   fRIFF.Format := 'WAVE';
@@ -598,49 +602,42 @@ Begin
   WriteString(Stream, 'WAVE');
 End;
 
-Procedure TWave.SaveInfoChunk(Const Stream: TStream);
-  Function CalcInfoSize(): Integer;
-  Begin
-    result := 0;
-    result := result + Ifthen(fInfo.IARL <> '', length(fInfo.IARL) + 4, 0);
-    result := result + Ifthen(fInfo.IART <> '', length(fInfo.IART) + 4, 0);
-    result := result + Ifthen(fInfo.ICMS <> '', length(fInfo.ICMS) + 4, 0);
-    result := result + Ifthen(fInfo.ICMT <> '', length(fInfo.ICMT) + 4, 0);
-    result := result + Ifthen(fInfo.ICOP <> '', length(fInfo.ICOP) + 4, 0);
-    result := result + Ifthen(fInfo.ICRD <> '', length(fInfo.ICRD) + 4, 0);
-    result := result + Ifthen(fInfo.ICRP <> '', length(fInfo.ICRP) + 4, 0);
-    result := result + Ifthen(fInfo.IDIM <> '', length(fInfo.IDIM) + 4, 0);
-    result := result + Ifthen(fInfo.IDPI <> '', length(fInfo.IDPI) + 4, 0);
-    result := result + Ifthen(fInfo.IENG <> '', length(fInfo.IENG) + 4, 0);
-    result := result + Ifthen(fInfo.IGNR <> '', length(fInfo.IGNR) + 4, 0);
-    result := result + Ifthen(fInfo.IKEY <> '', length(fInfo.IKEY) + 4, 0);
-    result := result + Ifthen(fInfo.ILGT <> '', length(fInfo.ILGT) + 4, 0);
-    result := result + Ifthen(fInfo.IMED <> '', length(fInfo.IMED) + 4, 0);
-    result := result + Ifthen(fInfo.INAM <> '', length(fInfo.INAM) + 4, 0);
-    result := result + Ifthen(fInfo.IPLT <> '', length(fInfo.IPLT) + 4, 0);
-    result := result + Ifthen(fInfo.IPRD <> '', length(fInfo.IPRD) + 4, 0);
-    result := result + Ifthen(fInfo.ISBJ <> '', length(fInfo.ISBJ) + 4, 0);
-    result := result + Ifthen(fInfo.ISFT <> '', length(fInfo.ISFT) + 4, 0);
-    result := result + Ifthen(fInfo.ISRC <> '', length(fInfo.ISRC) + 4, 0);
-    result := result + Ifthen(fInfo.ISRF <> '', length(fInfo.ISRF) + 4, 0);
-    result := result + Ifthen(fInfo.ITCH <> '', length(fInfo.ITCH) + 4, 0);
-  End;
-
+Function TWave.InfoChunkSize: uInt32;
 Var
-  aCunkSize, aInfoSize: uint32;
+  i, j: integer;
+Begin
+  result := 0;
+  For i := 0 To high(InfoIDs) Do Begin
+    j := length(InfoField(InfoIDs[i])^);
+    If j <> 0 Then result := result + 8 + j + 1 + (j + 1) Mod 2; // ID, Größe, Text, abschließende #0, Füllbyte
+  End;
+  If result <> 0 Then result := result + 12; // 'LIST' + Chunksize (4-Byte) + 'INFO'
+End;
+
+Procedure TWave.SaveInfoChunk(Const Stream: TStream);
+Var
+  aSize: uint32;
+  s: String;
+  i: Integer;
 Begin
   // https://www.daubnet.com/en/file-format-riff
-  aInfoSize := CalcInfoSize();
-  If aInfoSize = 0 Then exit; // No Info needed to write
-  Raise Exception.Create('Error, not implemented yet.!');
-  //  WriteString(Stream, 'LIST');
-  //  aCunkSize :=
-  //    4 // "LIST"
-  //  + 4 // "INFO"
-  //  + aInfoSize;
-  //  Stream.Write(aCunkSize, SizeOf(aCunkSize));
-  //  WriteString(Stream, 'INFO');
-  //  Stream.Write(aInfoSize, SizeOf(aInfoSize));
+  aSize := InfoChunkSize();
+  If aSize = 0 Then exit; // No Info needed to write
+  aSize := aSize - 8;
+  WriteString(Stream, 'LIST');
+  Stream.Write(aSize, SizeOf(aSize));
+  WriteString(Stream, 'INFO');
+  For i := 0 To high(InfoIDs) Do Begin
+    s := InfoField(InfoIDs[i])^;
+    If s <> '' Then Begin
+      s := s + #0;
+      aSize := length(s);
+      WriteString(Stream, InfoIDs[i]);
+      Stream.Write(aSize, SizeOf(aSize));
+      WriteString(Stream, s);
+      If odd(aSize) Then WriteString(Stream, #0); // Füllbyte
+    End;
+  End;
 End;
 
 Function TWave.GetSampleCount: uInt32;
@@ -675,7 +672,7 @@ End;
 
 Function TWave.LoadFromStream(Const Stream: TStream): Boolean;
 Var
-  BytesToRead: Int64;
+  BytesToRead, i: Int64;
 Begin
   ClearInfo();
   result := LoadRIFFChunk(Stream);
@@ -683,10 +680,15 @@ Begin
   // Lesen der Subchunks so lange bis alle Daten eingelesen wurden.
   ffmt.ID := ''; // Markieren als noch nicht Initialisiert
   ClearRawData;
-  BytesToRead := fRIFF.ChunkSize;
+  BytesToRead := Int64(fRIFF.ChunkSize) - 4; // 'WAVE' ist schon gelesen
+  // Programme die in eine Pipe schreiben kennen die Größe nicht -> Lesen bis zum Ende
+  If (fRIFF.ChunkSize = 0) Or (fRIFF.ChunkSize = high(uInt32)) Then BytesToRead := high(Int64);
   While (BytesToRead > 0) And result Do Begin
-    BytesToRead := BytesToRead - ReadChunk(Stream, Result);
+    i := ReadChunk(Stream, Result);
+    If i = 0 Then break; // Ende des Streams
+    BytesToRead := BytesToRead - i;
   End;
+  If SampleCount = 0 Then result := false; // Keine Daten gefunden
 End;
 
 Function TWave.SaveToFile(Const Filename: String): Boolean;
@@ -694,17 +696,22 @@ Var
   m: TMemoryStream;
 Begin
   m := TMemoryStream.Create;
-  result := SaveToStream(m);
-  m.SaveToFile(Filename);
-  m.free;
+  Try
+    result := SaveToStream(m);
+    If result Then m.SaveToFile(Filename);
+  Finally
+    m.free;
+  End;
 End;
 
 Function TWave.SaveToStream(Const Stream: TStream): Boolean;
+Var
+  Size: Int64;
 Begin
   result := false;
   If ffmt.ID = '' Then exit;
   // Die Chunksize der RIFF Datei ( = Filesize - 8 Byte) muss noch berechnet werden, der Rest wurde mit InitNewBuffer bereits gemacht.
-  fRIFF.ChunkSize :=
+  Size :=
     // RIFF - Header
 // Die Fehlenden 8-byte zur Filesize sind der Text 'RIFF' und die RiffChunksize
   4 + // 'WAVE'
@@ -713,12 +720,16 @@ Begin
   16 + // Anzahl Nutzdatenbytes FMT-Chunk
   // Data - Chunk
   8 + // 'data' + dataChungsize (4-byte)
-  ffmt.NumChannels * Length(fRawData[0]) * (ffmt.BitsPerSample Div 8) // Speicherverbrauch durch die Daten
+  Int64(ffmt.NumChannels) * Length(fRawData[0]) * (ffmt.BitsPerSample Div 8) // Speicherverbrauch durch die Daten
   ;
+  If odd(Size) Then Size := Size + 1; // Füllbyte des Data - Chunk
+  Size := Size + InfoChunkSize();
+  If Size > high(uInt32) Then exit; // Mehr geht in dem Format nicht
+  fRIFF.ChunkSize := Size;
   SaveRiFFChunk(Stream);
-  SaveInfoChunk(Stream);
   SaveFmtChunk(Stream);
   SaveDataChunk(stream);
+  SaveInfoChunk(Stream);
   result := true;
 End;
 
@@ -728,9 +739,9 @@ Var
   i: Integer;
 Begin
   result := false;
-  If (bitsPerSample Mod 8) <> 0 Then exit;
-  If (NewChannelCount <= 0) Then exit;
-  // Todo : Weitere Checks wären hier wohl angebracht !!
+  If Not (bitsPerSample In [8, 16, 24, 32]) Then exit;
+  If (NewChannelCount <= 0) Or (NewChannelCount > high(ffmt.NumChannels)) Then exit;
+  If (NewSampleRate <= 0) Or (NewSampleCount < 0) Then exit;
   ClearRawData;
   // Init des neuen ffmt Headers
   ffmt.ID := 'fmt ';
@@ -752,6 +763,7 @@ Var
   j: Integer;
 Begin
   result := false;
+  If Not assigned(fRawData) Then exit; // InitNewBuffer fehlt
   If Length(data) <> Length(fRawData) Then exit;
   For j := 0 To high(fRawData) Do Begin
     setlength(fRawData[j], high(fRawData[j]) + 2);
@@ -765,6 +777,7 @@ Var
   c, cnt, olen, j, i: integer;
 Begin
   result := false;
+  If Not assigned(fRawData) Then exit; // InitNewBuffer fehlt
   If length(data) Mod length(fRawData) <> 0 Then exit;
   c := length(fRawData); // Anzahl der Kanäle
   cnt := length(data) Div c; // Anzahl der Ein zu fügenden Samples
@@ -787,9 +800,12 @@ Begin
     exit;
   End;
   m := TMemoryStream.Create;
-  m.LoadFromFile(Filename);
-  result := LoadFromStream(m);
-  m.free;
+  Try
+    m.LoadFromFile(Filename);
+    result := LoadFromStream(m);
+  Finally
+    m.free;
+  End;
 End;
 
 End.

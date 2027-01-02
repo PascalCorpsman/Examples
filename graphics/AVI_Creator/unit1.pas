@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* AVI_Creator                                                     ??.??.???? *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -23,6 +23,7 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: AV, if fps is not valid                          *)
 (*                                                                            *)
 (******************************************************************************)
 Unit Unit1;
@@ -117,7 +118,13 @@ Begin
   sl.Sort;
   jp := LoadImg(sl[0]);
   avi := tgwavi.Create();
-  avi.Open(SaveDialog1.FileName, jp.Width, jp.Height, 'MJPG', strtointdef(Edit1.Text, 25), Nil);
+  If Not avi.Open(SaveDialog1.FileName, jp.Width, jp.Height, 'MJPG', strtointdef(Edit1.Text, 25), Nil) Then Begin
+    showmessage(avi.LastError);
+    avi.free;
+    jp.free;
+    sl.free;
+    exit;
+  End;
   m := TMemoryStream.Create;
   jp.SaveToStream(m);
   jp.free;
@@ -142,7 +149,7 @@ End;
 Procedure TForm1.FormCreate(Sender: TObject);
 Begin
   edit1.text := '25';
-  caption := 'Avi creater ver. 0.01';
+  caption := 'Avi creater ver. 0.02';
 End;
 
 End.

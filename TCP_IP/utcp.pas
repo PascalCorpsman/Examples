@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* UTCP                                                            23.04.2014 *)
 (*                                                                            *)
-(* Version     : 0.07                                                         *)
+(* Version     : 0.08                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -31,6 +31,10 @@
 (*               0.06 - added Flush                                           *)
 (*               0.07 - change UseLCL version to use TLTCPComponent           *)
 (*                      \-> Using LCLEventer and not callaction !             *)
+(*               0.08 - FIX: compile error with current Lazarus versions      *)
+(*                      (lazutf8sysutils does not exist anymore)              *)
+(*                      FIX: after a reconnect RecvByte returned the unread   *)
+(*                      bytes of the old connection                           *)
 (*                                                                            *)
 (******************************************************************************)
 Unit utcp;
@@ -104,13 +108,6 @@ Begin
   result := round(now * 1000 * 60 * 60 * 24);
 End;
 
-{$ELSE}
-Uses lazutf8sysutils;
-
-Function GetTickCount64(): QWord;
-Begin
-  Result := lazutf8sysutils.GetTickCount64();
-End;
 {$ENDIF}
 {$ENDIF}
 
@@ -204,6 +201,7 @@ Begin
   writeln('Connecting to : ' + IP_Address + ' : ' + inttostr(port));
 {$ENDIF}
   FQuit := False;
+  Flush(); // Reste einer alten Verbindung gehören nicht zur neuen
   If FCon.Connect(IP_Address, Port) Then Begin // if connect went ok
     t := GetTickCount64;
     Repeat

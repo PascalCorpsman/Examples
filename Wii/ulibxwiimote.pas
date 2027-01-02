@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* ulibxWiiMote                                                    2021.10.18 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -40,6 +40,8 @@
 (* Known Issues: Not all yet ported, ...                                      *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: xwii_iface_get_led always returned true          *)
+(*                      FIX: compile error on Windows                         *)
 (*                                                                            *)
 (******************************************************************************)
 Unit ulibxwiimote;
@@ -201,7 +203,7 @@ Function xwii_iface_dispatch(dev: xwii_iface; Var ev: Array Of Byte; size: size_
 
 Function xwii_iface_rumble(dev: xwii_iface; Value: cbool): cint{$IFDEF Linux} cdecl; external libxWII{$ENDIF};
 
-Function xwii_iface_get_led(dev: xwii_iface; led: cuint; Out state: cbool): cint{$IFDEF Linux} cdecl; external libxWII{$ENDIF}; // TODO: Das macht nicht den Eindruck als das es geht
+Function xwii_iface_get_led(dev: xwii_iface; led: cuint; Out state: cbool): cint;
 Function xwii_iface_set_led(dev: xwii_iface; led: cuint; state: cbool): cint{$IFDEF Linux} cdecl; external libxWII{$ENDIF}; // -- Das geht nur mit Root Rechten
 
 Function xwii_iface_get_battery(dev: xwii_iface; Out capacity: cuint8): cint{$IFDEF Linux} cdecl; external libxWII{$ENDIF};
@@ -222,6 +224,22 @@ Function xwii_monitor_get_fd(mon: xwii_monitor; blocking: cbool): cint{$IFDEF Li
 Function xwii_monitor_poll(monitor: xwii_monitor): PChar{$IFDEF Linux} cdecl; external libxWII{$ENDIF};
 
 Implementation
+
+{$IFDEF Linux}
+
+// In C ist bool nur 1 Byte groß, cbool sind 4 Byte -> 3 davon wären sonst zufällig
+Function xwii_iface_get_led_c(dev: xwii_iface; led: cuint; Out state: ByteBool): cint; cdecl; external libxWII name 'xwii_iface_get_led';
+
+Function xwii_iface_get_led(dev: xwii_iface; led: cuint; Out state: cbool): cint;
+Var
+  b: ByteBool;
+Begin
+  b := false;
+  result := xwii_iface_get_led_c(dev, led, b);
+  state := b;
+End;
+
+{$ENDIF}
 
 {$IFDEF Windows}
 
@@ -273,9 +291,9 @@ Begin
   result := 0;
 End;
 
-Function xwii_iface_dispatch(dev: xwii_iface; Out ev: Array Of Byte; size: size_t): cint;
+Function xwii_iface_dispatch(dev: xwii_iface; Var ev: Array Of Byte; size: size_t): cint;
 Begin
-  result := 0;
+  result := XWII_RETURN_OK + 1;
 End;
 
 Function xwii_iface_rumble(dev: xwii_iface; Value: cbool): cint;
@@ -303,11 +321,13 @@ End;
 Function xwii_iface_get_devtype(dev: xwii_iface; Var devtype: Pchar): cint;
 Begin
   devtype := Nil;
+  result := XWII_RETURN_OK + 1;
 End;
 
 Function xwii_iface_get_extension(dev: xwii_iface; Var extension: PChar): cint;
 Begin
   extension := Nil;
+  result := XWII_RETURN_OK + 1;
 End;
 
 Procedure xwii_iface_set_mp_normalization(dev: xwii_iface; x, y, z, factor: cint32);

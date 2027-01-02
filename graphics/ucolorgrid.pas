@@ -1,7 +1,7 @@
 (******************************************************************************)
 (* TColorGrid                                                      14.12.2025 *)
 (*                                                                            *)
-(* Version     : 0.01                                                         *)
+(* Version     : 0.02                                                         *)
 (*                                                                            *)
 (* Author      : Uwe Schächterle (Corpsman)                                   *)
 (*                                                                            *)
@@ -23,6 +23,7 @@
 (* Known Issues: none                                                         *)
 (*                                                                            *)
 (* History     : 0.01 - Initial version                                       *)
+(*               0.02 - FIX: OnForeGroundColorChange was never called         *)
 (*                                                                            *)
 (******************************************************************************)
 Unit uColorGrid;
@@ -219,8 +220,8 @@ Begin
   If fForegroundIndex = AValue Then Exit;
   fForegroundIndex := AValue;
   UpdateColorCaptions;
-  If assigned(OnBackGroundColorChange) Then
-    OnBackGroundColorChange(self);
+  If assigned(OnForeGroundColorChange) Then
+    OnForeGroundColorChange(self);
   Invalidate;
 End;
 
